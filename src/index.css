@@ -1,0 +1,83 @@
+@import "@fontsource/outfit/300.css";
+@import "@fontsource/outfit/400.css";
+@import "@fontsource/outfit/500.css";
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --color-bg: #E0E0D8;
+  --color-surface: #EAEAE3;
+  --color-surface-dim: #D5D5CC;
+  --color-topbar: #5F605C;
+  --color-chip-grey: #8B8C89;
+  --color-ink: #161616;
+  --color-muted: #7A7B75;
+  --color-muted-text: #555650;
+  --color-accent: #EFFF4F;
+  --color-line: #3A3A36;
+  --color-error: #C2493D;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  *,
+  *::before,
+  *::after {
+    border-color: var(--color-line);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Calm custom scrollbar aligned with stone palette */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #E0E0D8;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #8B8C89;
+  border-radius: 999px;
+  border: 2px solid #E0E0D8;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #5F605C;
+}

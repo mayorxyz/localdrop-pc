@@ -1,0 +1,17 @@
+appId: com.localdrop.desktop
+productName: LocalDrop
+directories:
+  buildResources: build
+  output: dist-electron
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+win:
+  target:
+    - nsis
+  artifactName: '${productName}-Setup-${version}.${ext}'
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true

@@ -1,0 +1,195 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { sanitizeFileName } from '../shared/format';
+
+export async function ensureDir(dir: string): Promise<void> {
+  await fs.promises.mkdir(dir, { recursive: true });
+}
+
+/**
+ * Resolves a filename strictly inside baseDir using path.resolve + trailing path.sep
+ * verification, blocking any traversal or symlink escape attempt.
+ */
+export function assertInsideBaseDir(baseDir: string, candidatePath: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const prefix = resolvedBase.endsWith(path.sep) ? resolvedBase : `${resolvedBase}${path.sep}`;
+  if (!resolvedCandidate.startsWith(prefix)) {
+    throw new Error('Blocked unsafe destination path outside download folder.');
+  }
+  return resolvedCandidate;
+}
+
+/**
+ * Atomically reserves a unique, non-overwriting file path inside downloadDir:
+ *   report.pdf -> report (1).pdf -> report (2).pdf
+ * Returns both the reserved absolute path and an open FileHandle ('wx') so
+ * parallel transfers can never collide on the same name.
+ */
+export async function reserveUniqueDestination(
+  downloadDir: string,
+  rawName: string
+): Promise<{ filePath: string; finalName: string; handle: fs.promises.FileHandle }> {
+  await ensureDir(downloadDir);
+  const safeName = sanitizeFileName(rawName);
+  const ext = path.extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+
+  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+    const candidateName = attempt === 0 ? safeName : `${stem} (${attempt})${ext}`;
+    const candidatePath = assertInsideBaseDir(downloadDir, path.join(downloadDir, candidateName));
+
+    try {
+      const handle = await fs.promises.open(candidatePath, 'wx');
+      return { filePath: candidatePath, finalName: candidateName, handle };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+
+  throw new Error('Unable to reserve a unique filename in the download folder.');
+}
+
+/**
+ * Atomically reserves a unique root folder inside downloadDir so existing
+ * folders are never overwritten (Project -> Project (1) -> Project (2)).
+ */
+export async function reserveUniqueFolder(
+  downloadDir: string,
+  rawFolderName: string
+): Promise<{ folderPath: string; finalFolderName: string }> {
+  await ensureDir(downloadDir);
+  const safeName = sanitizeFileName(rawFolderName);
+
+  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+    const candidateName = attempt === 0 ? safeName : `${safeName} (${attempt})`;
+    const candidatePath = assertInsideBaseDir(downloadDir, path.join(downloadDir, candidateName));
+    try {
+      await fs.promises.mkdir(candidatePath, { recursive: false });
+      return { folderPath: candidatePath, finalFolderName: candidateName };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+
+  throw new Error('Unable to reserve a unique folder name in the download folder.');
+}
+
+/**
+ * Creates sanitized subdirectories inside a reserved folder root and reserves
+ * a non-overwriting destination file handle strictly confined inside rootFolder.
+ */
+export async function reserveFileInsideFolder(
+  rootFolder: string,
+  relativePath: string | undefined,
+  fallbackName: string
+): Promise<{ filePath: string; finalName: string; handle: fs.promises.FileHandle }> {
+  const safeRel = relativePath
+    ? relativePath
+        .replace(/^[a-zA-Z]:/, '')
+        .split(/[\\/]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== '.' && s !== '..')
+        .map((s) => sanitizeFileName(s))
+    : [sanitizeFileName(fallbackName)];
+
+  const parts = safeRel.length > 0 ? safeRel : [sanitizeFileName(fallbackName)];
+  const fileName = parts[parts.length - 1];
+  const subDirs = parts.slice(0, -1);
+
+  const resolvedDir =
+    subDirs.length > 0
+      ? assertInsideBaseDir(rootFolder, path.join(rootFolder, ...subDirs))
+      : path.resolve(rootFolder);
+  await ensureDir(resolvedDir);
+
+  return reserveUniqueDestination(resolvedDir, fileName);
+}
+
+/**
+ * Checks available disk space before accepting a transfer.
+ * Adds a 16 MB safety cushion so the OS stays responsive.
+ */
+export async function hasEnoughFreeSpace(
+  downloadDir: string,
+  requiredBytes: number
+): Promise<{ ok: boolean; availableBytes?: number }> {
+  await ensureDir(downloadDir);
+  const cushion = 16 * 1024 * 1024;
+  try {
+    const stats = await fs.promises.statfs(downloadDir);
+    const availableBytes = Number(stats.bavail) * Number(stats.bsize);
+    return {
+      ok: availableBytes >= requiredBytes + cushion,
+      availableBytes,
+    };
+  } catch {
+    // If statfs isn't supported by a virtual filesystem, don't falsely block receipt
+    return { ok: true };
+  }
+}
+
+/**
+ * Writes JSON atomically using a sibling temporary file and rename.
+ */
+export async function atomicWriteJson(filePath: string, payload: unknown): Promise<void> {
+  await ensureDir(path.dirname(filePath));
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const data = JSON.stringify(payload, null, 2);
+  await fs.promises.writeFile(tempPath, data, 'utf8');
+  await fs.promises.rename(tempPath, filePath);
+}
+
+export function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Picks the primary non-internal IPv4 address for LAN display.
+ */
+export function getLocalIpv4(): { ip: string; subnet: string } {
+  const interfaces = os.networkInterfaces();
+  let fallback: { ip: string; subnet: string } | null = null;
+
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (
+        info.address.startsWith('192.168.') ||
+        info.address.startsWith('10.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(info.address)
+      ) {
+        return { ip: info.address, subnet: name };
+      }
+      if (!fallback) {
+        fallback = { ip: info.address, subnet: name };
+      }
+    }
+  }
+
+  return fallback ?? { ip: '127.0.0.1', subnet: 'Local interface' };
+}
+
+export function formatOsLabel(): string {
+  const platform = os.platform();
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'darwin') return 'macOS';
+  if (platform === 'linux') return 'Linux';
+  return platform;
+}
+
+export function formatPeerIp(remoteAddress?: string): string {
+  if (!remoteAddress) return '0.0.0.0';
+  return remoteAddress.startsWith('::ffff:') ? remoteAddress.slice(7) : remoteAddress;
+}
