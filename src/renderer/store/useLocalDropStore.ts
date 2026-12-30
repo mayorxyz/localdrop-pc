@@ -11,6 +11,7 @@ import {
   MAX_CONCURRENT_FILES,
   type ActiveTransfer,
   type AppSettings,
+  type DuplicatePolicy,
   type FileCategory,
   type FileMeta,
   type IncomingRequest,
@@ -80,6 +81,7 @@ interface LocalDropState {
   cancelTransferEntry: (sessionId: string) => Promise<void>;
   retryActiveTransfer: () => void;
   retryTransferEntry: (entryId: string) => Promise<void>;
+  removeIncompleteEntry: (entryId: string) => Promise<void>;
   clearCompleted: () => void;
   tickActiveTransfer: () => void;
 
@@ -89,7 +91,7 @@ interface LocalDropState {
 
   // Incoming request
   triggerSampleIncomingRequest: () => void;
-  acceptIncomingRequest: () => Promise<void>;
+  acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
   declineIncomingRequest: () => Promise<void>;
 
   // Drag-and-drop, file & folder pickers
@@ -208,11 +210,13 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       const status: TransferStatus =
         event.type === 'completed'
           ? 'completed'
-          : event.type === 'failed'
-            ? 'failed'
-            : event.type === 'cancelled'
-              ? 'cancelled'
-              : 'sending';
+          : event.type === 'incomplete'
+            ? 'incomplete'
+            : event.type === 'failed'
+              ? 'failed'
+              : event.type === 'cancelled'
+                ? 'cancelled'
+                : 'sending';
 
       const prevActive = state.activeTransfer;
       const isSameSession = prevActive?.sessionId === event.sessionId;
@@ -275,6 +279,10 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         bytesTransferred: event.bytesTransferred,
         avgSpeedMbps: event.speedMbps,
         errorMessage: event.errorMessage,
+        statusNote: event.statusNote,
+        skippedCount: event.skippedCount,
+        alreadyExistsCount: event.alreadyExistsCount,
+        hasIncompletePart: event.hasIncompletePart,
         retryFilePaths: prevEntry?.retryFilePaths,
         retryFolderPath: prevEntry?.retryFolderPath,
       };
@@ -290,7 +298,13 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         : `${event.files.length} ${event.files.length === 1 ? 'file' : 'files'}`;
 
       if (event.type === 'completed') {
-        toast = `${event.direction === 'sending' ? 'Sent' : 'Received'} ${itemLabel} (${event.peerName})`;
+        if (event.statusNote === 'Already exists') {
+          toast = `${itemLabel} already exists`;
+        } else {
+          toast = `${event.direction === 'sending' ? 'Sent' : 'Received'} ${itemLabel} (${event.peerName})`;
+        }
+      } else if (event.type === 'incomplete') {
+        toast = event.errorMessage ?? 'Transfer incomplete';
       } else if (event.type === 'failed') {
         toast = event.errorMessage ?? 'Transfer failed';
       } else if (event.type === 'cancelled') {
@@ -350,7 +364,7 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       activeTransfer:
         state.activeTransfer?.sessionId === sessionId ? null : state.activeTransfer,
       transfers: state.transfers.map((item) =>
-        item.sessionId === sessionId
+        item.sessionId === sessionId && item.status !== 'incomplete'
           ? { ...item, status: 'cancelled' as TransferStatus, avgSpeedMbps: 0 }
           : item
       ),
@@ -405,6 +419,25 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     } catch (err) {
       set({
         toastMessage: err instanceof Error ? err.message : 'Retry failed.',
+      });
+    }
+  },
+
+  removeIncompleteEntry: async (entryId) => {
+    const entry = get().transfers.find((e) => e.id === entryId);
+    if (!entry) return;
+    try {
+      await getBridge().removeIncomplete(entry.sessionId);
+      set((state) => ({
+        transfers: state.transfers.filter((t) => t.id !== entryId),
+        activeTransfer:
+          state.activeTransfer?.sessionId === entry.sessionId ? null : state.activeTransfer,
+        toastMessage: 'Removed incomplete download',
+      }));
+    } catch (err) {
+      set({
+        toastMessage:
+          err instanceof Error ? err.message : 'Unable to remove incomplete download.',
       });
     }
   },
@@ -472,16 +505,23 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     getBridge().previewTriggerIncoming?.();
   },
 
-  acceptIncomingRequest: async () => {
+  acceptIncomingRequest: async (decisions) => {
     const req = get().incomingRequest;
     if (!req) return;
-    await getBridge().respondIncoming(req.id, true);
+    await getBridge().respondIncoming(req.id, true, decisions);
+    const nonIdenticalCount = (req.duplicates ?? []).filter((d) => !d.identical).length;
+    const allIdentical =
+      Boolean(req.duplicates?.length) &&
+      req.duplicates?.length === req.files.length &&
+      nonIdenticalCount === 0;
     set({
       incomingRequest: null,
       activeTab: 'transfers',
-      toastMessage: req.folderName
-        ? `Accepted folder ${req.folderName}`
-        : `Accepted ${req.files.length} ${req.files.length === 1 ? 'file' : 'files'} from ${req.senderName}`,
+      toastMessage: allIdentical
+        ? `${req.folderName ?? req.files[0]?.name ?? 'Files'} already exists`
+        : req.folderName
+          ? `Accepted folder ${req.folderName}`
+          : `Accepted ${req.files.length} ${req.files.length === 1 ? 'file' : 'files'} from ${req.senderName}`,
     });
   },
 

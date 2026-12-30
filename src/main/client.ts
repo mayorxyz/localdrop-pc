@@ -9,6 +9,7 @@ import {
   Ipv4Schema,
   LARGE_FILE_THRESHOLD_BYTES,
   MAX_CONCURRENT_FILES,
+  PreflightResponseSchema,
   PROGRESS_EMIT_INTERVAL_MS,
   PROTOCOL_VERSION,
   STREAM_BUFFER_BYTES,
@@ -27,6 +28,7 @@ import {
   sanitizeFileName,
   sanitizeRelativePath,
 } from '../shared/format';
+import { computeFileSha256, hashFilePrefix } from './storage';
 
 interface ActiveSendSession {
   sessionId: string;
@@ -203,6 +205,7 @@ export class LocalDropClient {
         mime,
         category: inferCategory(baseName, mime),
         relativePath,
+        mtimeMs: Math.floor(stat.mtimeMs),
         localPath: resolved,
       });
     }
@@ -293,6 +296,39 @@ export class LocalDropClient {
     const filesMeta: FileMeta[] = pickedFiles.map(({ localPath: _localPath, ...meta }) => meta);
     const totalBytes = filesMeta.reduce((sum, f) => sum + f.size, 0);
 
+    // Optional backward-compatible preflight: hash ONLY files whose name and size match
+    // an existing file on the receiver so identical files are detected before starting.
+    try {
+      const preflightRes = await httpPostJson(
+        `http://${safeIp}:${input.port}/transfer/preflight`,
+        {
+          folderName,
+          files: filesMeta.map((f) => ({
+            id: f.id,
+            name: f.name,
+            size: f.size,
+            relativePath: f.relativePath,
+          })),
+        },
+        { timeoutMs: 10_000, agent: this.httpAgent }
+      );
+      if (preflightRes.statusCode === 200) {
+        const parsedPre = PreflightResponseSchema.safeParse(preflightRes.body);
+        if (parsedPre.success && parsedPre.data.matchingFileIds.length > 0) {
+          const matchSet = new Set(parsedPre.data.matchingFileIds);
+          for (let i = 0; i < pickedFiles.length; i += 1) {
+            if (matchSet.has(pickedFiles[i].id)) {
+              const digest = await computeFileSha256(pickedFiles[i].localPath);
+              filesMeta[i].sha256 = digest;
+              pickedFiles[i].sha256 = digest;
+            }
+          }
+        }
+      }
+    } catch {
+      // Older peers without /transfer/preflight proceed normally
+    }
+
     const requestRes = await httpPostJson(
       `http://${safeIp}:${input.port}/transfer/request`,
       {
@@ -320,6 +356,11 @@ export class LocalDropClient {
     }
 
     const accepted = TransferAcceptResponseSchema.parse(requestRes.body);
+    const acceptedSet = new Set(accepted.acceptedFileIds);
+    const skippedFileIds = accepted.skippedFileIds ?? [];
+    const alreadyExistsFileIds = accepted.alreadyExistsFileIds ?? [];
+    const resumeOffsets = accepted.resumeOffsets ?? {};
+
     const session: ActiveSendSession = {
       sessionId: accepted.sessionId,
       ip: safeIp,
@@ -333,6 +374,11 @@ export class LocalDropClient {
     const smallConcurrency = Math.max(1, Math.min(MAX_CONCURRENT_FILES, params.maxConcurrentFiles));
     const startedAtMs = Date.now();
     const sentByFile = new Map<string, number>();
+    for (const [fid, offset] of Object.entries(resumeOffsets)) {
+      if (acceptedSet.has(fid) && offset > 0) {
+        sentByFile.set(fid, offset);
+      }
+    }
     let lastEmitMs = 0;
 
     const sumSent = () => {
@@ -345,12 +391,13 @@ export class LocalDropClient {
       type: TransferProgressEvent['type'],
       fileIndex: number,
       fileSha256?: { fileId: string; sha256: string },
-      errorMessage?: string
+      errorMessage?: string,
+      statusNote?: string
     ) => {
       const bytesTransferred = sumSent();
       const elapsedSec = Math.max(0.05, (Date.now() - startedAtMs) / 1000);
       const speedMbps =
-        type === 'completed' || type === 'failed' || type === 'cancelled'
+        type === 'completed' || type === 'incomplete' || type === 'failed' || type === 'cancelled'
           ? 0
           : Number((bytesTransferred / (1024 * 1024) / elapsedSec).toFixed(1));
       const remaining = Math.max(0, totalBytes - bytesTransferred);
@@ -374,6 +421,9 @@ export class LocalDropClient {
         etaSeconds,
         timestampIso: new Date().toISOString(),
         errorMessage,
+        statusNote,
+        skippedCount: skippedFileIds.length,
+        alreadyExistsCount: alreadyExistsFileIds.length,
         fileSha256,
       });
     };
@@ -390,12 +440,27 @@ export class LocalDropClient {
       }
     };
 
+    // If every file was skipped (e.g. identical duplicates), finish cleanly with zero bytes sent
+    if (accepted.acceptedFileIds.length === 0) {
+      const note =
+        alreadyExistsFileIds.length === filesMeta.length
+          ? 'Already exists'
+          : skippedFileIds.length > 0
+            ? 'Skipped existing files'
+            : undefined;
+      this.activeSessions.delete(session.sessionId);
+      emit('completed', 0, undefined, undefined, note);
+      return { sessionId: accepted.sessionId };
+    }
+
     lastEmitMs = Date.now();
     emit('started', 0);
 
     void (async () => {
       try {
-        const allJobs = pickedFiles.map((file, index) => ({ file, index }));
+        const allJobs = pickedFiles
+          .map((file, index) => ({ file, index }))
+          .filter((j) => acceptedSet.has(j.file.id));
         // Send small files in parallel (3–6 by default); send large files strictly one at a time
         const smallJobs = allJobs.filter((j) => j.file.size < LARGE_FILE_THRESHOLD_BYTES);
         const largeJobs = allJobs.filter((j) => j.file.size >= LARGE_FILE_THRESHOLD_BYTES);
@@ -411,10 +476,15 @@ export class LocalDropClient {
             while (queue.length > 0 && !session.cancelled) {
               const job = queue.shift();
               if (!job) break;
+              const rawOffset = resumeOffsets[job.file.id] ?? 0;
+              const resumeOffset =
+                rawOffset > 0 && rawOffset < job.file.size ? rawOffset : 0;
+
               await this.streamSingleFile({
                 session,
                 file: job.file,
                 fileIndex: job.index,
+                resumeOffset,
                 verifySha256,
                 onChunk: (bytesWritten) => {
                   sentByFile.set(job.file.id, bytesWritten);
@@ -445,7 +515,13 @@ export class LocalDropClient {
         if (session.cancelled) {
           emit('cancelled', 0, undefined, 'Transfer cancelled.');
         } else {
-          emit('completed', filesMeta.length - 1);
+          const note =
+            alreadyExistsFileIds.length > 0
+              ? `${alreadyExistsFileIds.length} already existed`
+              : skippedFileIds.length > 0
+                ? `${skippedFileIds.length} skipped`
+                : undefined;
+          emit('completed', filesMeta.length - 1, undefined, undefined, note);
         }
       } catch (err) {
         if (session.cancelled) {
@@ -462,21 +538,43 @@ export class LocalDropClient {
     return { sessionId: accepted.sessionId };
   }
 
-  private streamSingleFile(params: {
+  private async streamSingleFile(params: {
     session: ActiveSendSession;
     file: PickedLocalFile;
     fileIndex: number;
+    resumeOffset: number;
     verifySha256: boolean;
     onChunk: (bytesWritten: number) => void;
     onComplete: (sha256?: string) => void;
   }): Promise<void> {
-    const { session, file, verifySha256, onChunk, onComplete } = params;
+    const { session, file, resumeOffset, verifySha256, onChunk, onComplete } = params;
     const bufferSize =
       file.size > 0 && file.size < STREAM_BUFFER_BYTES
         ? Math.max(64 * 1024, file.size)
         : STREAM_BUFFER_BYTES;
 
-    return new Promise((resolve, reject) => {
+    const hasher = verifySha256 || Boolean(file.sha256) ? crypto.createHash('sha256') : null;
+    if (hasher && resumeOffset > 0) {
+      await hashFilePrefix(file.localPath, hasher, resumeOffset, bufferSize);
+    }
+
+    const bytesToSend = Math.max(0, file.size - resumeOffset);
+    const headers: http.OutgoingHttpHeaders = {
+      Authorization: `Bearer ${session.token}`,
+      'Content-Type': file.mime || 'application/octet-stream',
+      'Content-Length': bytesToSend,
+      'Content-Encoding': 'identity', // Never compress before sending
+      'X-LocalDrop-Defer-Commit': '1', // Receiver verifies size & SHA-256 before renaming .part
+      Connection: 'keep-alive',
+    };
+    if (resumeOffset > 0) {
+      headers['Content-Range'] = `bytes ${resumeOffset}-${file.size - 1}/${file.size}`;
+    }
+
+    const { finalDigest, pendingCommit } = await new Promise<{
+      finalDigest?: string;
+      pendingCommit: boolean;
+    }>((resolve, reject) => {
       const req = http.request(
         {
           hostname: session.ip,
@@ -484,33 +582,35 @@ export class LocalDropClient {
           path: `/transfer/${encodeURIComponent(session.sessionId)}/${encodeURIComponent(file.id)}`,
           method: 'PUT',
           agent: this.httpAgent,
-          headers: {
-            Authorization: `Bearer ${session.token}`,
-            'Content-Type': file.mime || 'application/octet-stream',
-            'Content-Length': file.size,
-            'Content-Encoding': 'identity', // Never compress before sending
-            Connection: 'keep-alive',
-          },
+          headers,
         },
         (res) => {
-          res.resume();
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
           res.on('end', () => {
             session.requests.delete(req);
             if ((res.statusCode ?? 500) >= 400) {
               reject(new Error(`Upload failed for ${file.name} (status ${res.statusCode}).`));
               return;
             }
-            onComplete(finalDigest);
-            resolve();
+            let wantsCommit = false;
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+                pendingCommit?: boolean;
+              };
+              wantsCommit = Boolean(body?.pendingCommit);
+            } catch {
+              wantsCommit = false;
+            }
+            resolve({ finalDigest: digestResult, pendingCommit: wantsCommit });
           });
         }
       );
 
       req.setNoDelay(true);
       session.requests.add(req);
-      let finalDigest: string | undefined;
-      let bytesSent = 0;
-      const hasher = verifySha256 ? crypto.createHash('sha256') : null;
+      let digestResult: string | undefined;
+      let bytesSent = resumeOffset;
 
       // Single-pass inline hashing and progress metering with matching backpressure buffer
       const meter = new Transform({
@@ -527,13 +627,16 @@ export class LocalDropClient {
         },
         flush(callback) {
           if (hasher) {
-            finalDigest = hasher.digest('hex');
+            digestResult = hasher.digest('hex');
           }
           callback();
         },
       });
 
-      const readStream = fs.createReadStream(file.localPath, { highWaterMark: bufferSize });
+      const readStream = fs.createReadStream(file.localPath, {
+        start: resumeOffset > 0 ? resumeOffset : undefined,
+        highWaterMark: bufferSize,
+      });
 
       req.on('error', (err) => {
         session.requests.delete(req);
@@ -546,5 +649,25 @@ export class LocalDropClient {
         reject(err);
       });
     });
+
+    if (pendingCommit && !session.cancelled) {
+      const commitRes = await httpPostJson(
+        `http://${session.ip}:${session.port}/transfer/${encodeURIComponent(session.sessionId)}/${encodeURIComponent(file.id)}/commit`,
+        { sha256: finalDigest ?? file.sha256 },
+        { timeoutMs: 30_000, bearerToken: session.token, agent: this.httpAgent }
+      );
+      if (commitRes.statusCode !== 200) {
+        const reason =
+          commitRes.body &&
+          typeof commitRes.body === 'object' &&
+          'error' in commitRes.body &&
+          typeof (commitRes.body as { error?: unknown }).error === 'string'
+            ? (commitRes.body as { error: string }).error
+            : `Failed to verify ${file.name} (status ${commitRes.statusCode}).`;
+        throw new Error(reason);
+      }
+    }
+
+    onComplete(finalDigest ?? file.sha256);
   }
 }

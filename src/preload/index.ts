@@ -3,6 +3,7 @@ import {
   IPC_CHANNELS,
   type AppBootstrap,
   type AppSettings,
+  type DuplicatePolicy,
   type IncomingRequest,
   type LocalDropBridge,
   type PeerDevice,
@@ -56,8 +57,16 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.cancelTransfer, { sessionId });
   },
 
-  respondIncoming(requestId: string, accepted: boolean): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.respondIncoming, { requestId, accepted });
+  removeIncomplete(sessionId: string): Promise<{ removedCount: number }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.removeIncomplete, { sessionId });
+  },
+
+  respondIncoming(
+    requestId: string,
+    accepted: boolean,
+    decisions?: Record<string, DuplicatePolicy>
+  ): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.respondIncoming, { requestId, accepted, decisions });
   },
 
   updateSettings(settings: AppSettings): Promise<AppSettings> {

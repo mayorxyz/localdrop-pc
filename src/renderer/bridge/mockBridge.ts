@@ -5,6 +5,7 @@ import {
   type ActiveTransfer,
   type AppBootstrap,
   type AppSettings,
+  type DuplicatePolicy,
   type FileMeta,
   type IncomingRequest,
   type LocalDropBridge,
@@ -438,10 +439,52 @@ export function createMockBridge(): LocalDropBridge {
       }
     },
 
-    async respondIncoming(requestId: string, accepted: boolean): Promise<void> {
+    async removeIncomplete(): Promise<{ removedCount: number }> {
+      return { removedCount: 1 };
+    },
+
+    async respondIncoming(
+      requestId: string,
+      accepted: boolean,
+      decisions?: Record<string, DuplicatePolicy>
+    ): Promise<void> {
       const req = pendingIncoming.get(requestId);
       pendingIncoming.delete(requestId);
       if (!req || !accepted) return;
+
+      const identicalIds = new Set(
+        (req.duplicates ?? []).filter((d) => d.identical).map((d) => d.fileId)
+      );
+      const filesToSend = req.files.filter((file) => {
+        if (identicalIds.has(file.id)) return false;
+        const policy = decisions?.[file.id] ?? 'keep-both';
+        return policy !== 'skip';
+      });
+
+      if (filesToSend.length === 0) {
+        transferListener?.({
+          type: 'completed',
+          sessionId: `preview-skip-${Date.now().toString(36)}`,
+          direction: 'received',
+          peerId: req.senderId,
+          peerName: req.senderName,
+          peerType: req.senderType,
+          peerIp: req.senderIp,
+          peerPort: DEFAULT_PORT,
+          folderName: req.folderName,
+          files: req.files,
+          currentFileIndex: req.files.length,
+          totalBytes: req.totalBytes,
+          bytesTransferred: 0,
+          speedMbps: 0,
+          etaSeconds: 0,
+          timestampIso: new Date().toISOString(),
+          statusNote: identicalIds.size > 0 ? 'Already exists' : 'Skipped',
+          alreadyExistsCount: identicalIds.size,
+          skippedCount: req.files.length - identicalIds.size,
+        });
+        return;
+      }
 
       startSimulatedStream({
         sessionId: `preview-recv-${Date.now().toString(36)}`,
@@ -452,7 +495,7 @@ export function createMockBridge(): LocalDropBridge {
         peerIp: req.senderIp,
         peerPort: DEFAULT_PORT,
         folderName: req.folderName,
-        files: req.files,
+        files: filesToSend,
       });
     },
 
@@ -516,6 +559,20 @@ export function createMockBridge(): LocalDropBridge {
             category: 'video',
           },
         ],
+        duplicates: [
+          {
+            fileId: 'pin-1',
+            existingPath: 'Trip_Photos/day1/day1.jpg',
+            existingName: 'day1.jpg',
+            identical: true,
+          },
+          {
+            fileId: 'pin-2',
+            existingPath: 'Trip_Photos/day2/clip.mp4',
+            existingName: 'clip.mp4',
+            identical: false,
+          },
+        ],
       };
       pendingIncoming.set(id, req);
       incomingListener?.(req);
@@ -545,9 +602,10 @@ export function createMockBridge(): LocalDropBridge {
           i === 0
             ? {
                 ...t,
-                status: 'failed' as const,
+                status: 'incomplete' as const,
                 bytesTransferred: Math.round(t.totalBytes * 0.42),
-                errorMessage: 'Connection interrupted.',
+                hasIncompletePart: true,
+                errorMessage: 'Incomplete download saved as .part.',
               }
             : t
         );

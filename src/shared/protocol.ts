@@ -38,6 +38,7 @@ export const TransferStatusSchema = z.enum([
   'pending',
   'sending',
   'paused',
+  'incomplete',
   'completed',
   'failed',
   'cancelled',
@@ -79,6 +80,16 @@ export const InfoResponseSchema = z.object({
 });
 export type InfoResponse = z.infer<typeof InfoResponseSchema>;
 
+export const DuplicatePolicySchema = z.enum(['replace', 'skip', 'keep-both']);
+export type DuplicatePolicy = z.infer<typeof DuplicatePolicySchema>;
+
+export interface DuplicateFilePlan {
+  fileId: string;
+  existingPath: string;
+  existingName: string;
+  identical: boolean;
+}
+
 export const FileMetaSchema = z.object({
   id: z
     .string()
@@ -91,8 +102,40 @@ export const FileMetaSchema = z.object({
   category: FileCategorySchema,
   sha256: z.string().length(64).optional(),
   relativePath: z.string().max(512).optional(),
+  /** Source file modified time (ms since epoch) used to safely validate .part resume */
+  mtimeMs: z.number().int().nonnegative().optional(),
 });
 export type FileMeta = z.infer<typeof FileMetaSchema>;
+
+export const PreflightRequestSchema = z.object({
+  folderName: z.string().min(1).max(200).optional(),
+  files: z
+    .array(
+      z.object({
+        id: z
+          .string()
+          .min(1)
+          .max(64)
+          .regex(/^[a-zA-Z0-9_-]+$/),
+        name: z.string().min(1).max(255),
+        size: z.number().int().nonnegative(),
+        relativePath: z.string().max(512).optional(),
+      })
+    )
+    .min(1)
+    .max(5000),
+});
+export type PreflightRequest = z.infer<typeof PreflightRequestSchema>;
+
+export const PreflightResponseSchema = z.object({
+  matchingFileIds: z.array(z.string()),
+});
+export type PreflightResponse = z.infer<typeof PreflightResponseSchema>;
+
+export const CommitFileRequestSchema = z.object({
+  sha256: z.string().length(64).optional(),
+});
+export type CommitFileRequest = z.infer<typeof CommitFileRequestSchema>;
 
 export const TransferRequestSchema = z.object({
   senderId: SafeIdSchema,
@@ -109,6 +152,9 @@ export const TransferAcceptResponseSchema = z.object({
   sessionId: SafeIdSchema,
   token: z.string().min(16).max(128),
   acceptedFileIds: z.array(z.string()),
+  skippedFileIds: z.array(z.string()).optional(),
+  alreadyExistsFileIds: z.array(z.string()).optional(),
+  resumeOffsets: z.record(z.string(), z.number().int().nonnegative()).optional(),
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
 
@@ -188,6 +234,10 @@ export interface SessionTransferEntry {
   bytesTransferred: number;
   avgSpeedMbps: number;
   errorMessage?: string;
+  statusNote?: string;
+  skippedCount?: number;
+  alreadyExistsCount?: number;
+  hasIncompletePart?: boolean;
   /** Retained in memory on sender only so Retry can resend during the session */
   retryFilePaths?: string[];
   retryFolderPath?: string;
@@ -223,6 +273,7 @@ export interface IncomingRequest {
   files: FileMeta[];
   totalBytes: number;
   requestedAtIso: string;
+  duplicates?: DuplicateFilePlan[];
 }
 
 export interface PickedLocalFile extends FileMeta {
@@ -251,6 +302,7 @@ export type SendFilesRequest = z.infer<typeof SendFilesRequestSchema>;
 export const IncomingDecisionSchema = z.object({
   requestId: SafeIdSchema,
   accepted: z.boolean(),
+  decisions: z.record(z.string(), DuplicatePolicySchema).optional(),
 });
 export type IncomingDecision = z.infer<typeof IncomingDecisionSchema>;
 
@@ -258,8 +310,19 @@ export const CancelTransferSchema = z.object({
   sessionId: SafeIdSchema,
 });
 
+export const RemoveIncompleteSchema = z.object({
+  sessionId: SafeIdSchema,
+});
+
 export interface TransferProgressEvent {
-  type: 'started' | 'progress' | 'file-complete' | 'completed' | 'failed' | 'cancelled';
+  type:
+    | 'started'
+    | 'progress'
+    | 'file-complete'
+    | 'completed'
+    | 'incomplete'
+    | 'failed'
+    | 'cancelled';
   sessionId: string;
   direction: TransferDirection;
   peerId: string;
@@ -276,6 +339,10 @@ export interface TransferProgressEvent {
   etaSeconds: number;
   timestampIso: string;
   errorMessage?: string;
+  statusNote?: string;
+  skippedCount?: number;
+  alreadyExistsCount?: number;
+  hasIncompletePart?: boolean;
   fileSha256?: { fileId: string; sha256: string };
 }
 
@@ -295,6 +362,7 @@ export const IPC_CHANNELS = {
   inspectPaths: 'localdrop:inspect-paths',
   sendFiles: 'localdrop:send-files',
   cancelTransfer: 'localdrop:cancel-transfer',
+  removeIncomplete: 'localdrop:remove-incomplete',
   respondIncoming: 'localdrop:respond-incoming',
   updateSettings: 'localdrop:update-settings',
   onDevicesUpdated: 'localdrop:event-devices-updated',
@@ -318,7 +386,12 @@ export interface LocalDropBridge {
   getPathForFile(file: File): string | null;
   sendFiles(input: SendFilesRequest): Promise<{ sessionId: string }>;
   cancelTransfer(sessionId: string): Promise<void>;
-  respondIncoming(requestId: string, accepted: boolean): Promise<void>;
+  removeIncomplete(sessionId: string): Promise<{ removedCount: number }>;
+  respondIncoming(
+    requestId: string,
+    accepted: boolean,
+    decisions?: Record<string, DuplicatePolicy>
+  ): Promise<void>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void;
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void;
@@ -343,14 +416,4 @@ export interface LocalDropBridge {
 export interface SettingsRepository {
   loadSettings(): AppSettings | null;
   saveSettings(settings: AppSettings): void;
-}
-
-export const DuplicatePolicySchema = z.enum(['replace', 'skip', 'keep-both']);
-export type DuplicatePolicy = z.infer<typeof DuplicatePolicySchema>;
-
-export interface DuplicateFilePlan {
-  fileId: string;
-  existingPath: string;
-  existingName: string;
-  identical: boolean;
 }

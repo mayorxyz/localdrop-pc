@@ -5,6 +5,7 @@ import {
   Pause,
   RotateCcw,
   Search,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -20,9 +21,11 @@ interface TimelineProps {
 function StatusLabel({
   status,
   direction,
+  statusNote,
 }: {
   status: TransferStatus;
   direction: TransferDirection;
+  statusNote?: string;
 }) {
   switch (status) {
     case 'sending':
@@ -46,6 +49,13 @@ function StatusLabel({
           Paused
         </span>
       );
+    case 'incomplete':
+      return (
+        <span className="inline-flex items-center gap-1 text-[12px] font-medium text-error">
+          <AlertCircle className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+          Incomplete
+        </span>
+      );
     case 'failed':
       return (
         <span className="inline-flex items-center gap-1 text-[12px] font-medium text-error">
@@ -63,7 +73,7 @@ function StatusLabel({
       return (
         <span className="inline-flex items-center gap-1 text-[12px] font-normal text-muted-text">
           <Check className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
-          Completed
+          {statusNote === 'Already exists' ? 'Already exists' : 'Completed'}
         </span>
       );
   }
@@ -73,14 +83,18 @@ function TimelineItemCard({
   entry,
   onRetry,
   onCancel,
+  onRemoveIncomplete,
 }: {
   entry: SessionTransferEntry;
   onRetry: (id: string) => void;
   onCancel: (sessionId: string) => void;
+  onRemoveIncomplete: (id: string) => void;
 }) {
   const isSending = entry.direction === 'sending';
   const isActive = entry.status === 'sending' || entry.status === 'pending' || entry.status === 'paused';
-  const canRetry = entry.status === 'failed' || entry.status === 'cancelled';
+  const isIncomplete = entry.status === 'incomplete';
+  const canRetry = isIncomplete || entry.status === 'failed' || entry.status === 'cancelled';
+  const canRemovePart = isIncomplete || Boolean(entry.hasIncompletePart && !isActive);
   const pct =
     entry.totalBytes > 0
       ? Math.min(100, Math.round((entry.bytesTransferred / entry.totalBytes) * 100))
@@ -104,7 +118,11 @@ function TimelineItemCard({
           </h3>
         </div>
         <div className="shrink-0 text-right">
-          <StatusLabel status={entry.status} direction={entry.direction} />
+          <StatusLabel
+            status={entry.status}
+            direction={entry.direction}
+            statusNote={entry.statusNote}
+          />
           <div className="text-[12px] text-muted-text tabular-nums">
             {formatBytes(entry.totalBytes)} · {entry.timeText}
           </div>
@@ -130,11 +148,16 @@ function TimelineItemCard({
         <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-dim">
           <div
             className={`h-full rounded-full transition-all duration-150 ${
-              entry.status === 'failed' ? 'bg-error' : 'bg-ink'
+              entry.status === 'failed' || isIncomplete ? 'bg-error' : 'bg-ink'
             }`}
             style={{ width: `${pct}%` }}
           />
         </div>
+        {entry.status === 'completed' &&
+          entry.statusNote &&
+          entry.statusNote !== 'Already exists' && (
+            <div className="mt-1.5 text-[12px] text-muted-text">{entry.statusNote}</div>
+          )}
       </div>
 
       {/* Cancel / Retry actions */}
@@ -153,17 +176,38 @@ function TimelineItemCard({
 
       {canRetry && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[16px] bg-bg px-3 py-2">
-          <span className={`text-[12px] ${entry.status === 'failed' ? 'text-error' : 'text-muted-text'}`}>
-            {entry.errorMessage ?? (entry.status === 'cancelled' ? 'Transfer cancelled.' : 'Transfer interrupted.')}
-          </span>
-          <button
-            type="button"
-            onClick={() => onRetry(entry.id)}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-ink px-3 text-[12px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+          <span
+            className={`text-[12px] ${
+              entry.status === 'failed' || isIncomplete ? 'text-error' : 'text-muted-text'
+            }`}
           >
-            <RotateCcw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
-            <span>Retry</span>
-          </button>
+            {entry.errorMessage ??
+              (isIncomplete
+                ? 'Incomplete download saved as .part.'
+                : entry.status === 'cancelled'
+                  ? 'Transfer cancelled.'
+                  : 'Transfer interrupted.')}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {canRemovePart && (
+              <button
+                type="button"
+                onClick={() => onRemoveIncomplete(entry.id)}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line/50 px-3 text-[12px] font-normal text-ink transition-colors duration-150 hover:border-error hover:bg-error hover:text-white"
+              >
+                <Trash2 className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+                <span>Remove</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onRetry(entry.id)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-ink px-3 text-[12px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+            >
+              <RotateCcw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
         </div>
       )}
     </article>
@@ -176,6 +220,7 @@ export function Timeline({ entries }: TimelineProps) {
   const activeFilter = useLocalDropStore((s) => s.activeFilter);
   const retryTransferEntry = useLocalDropStore((s) => s.retryTransferEntry);
   const cancelTransferEntry = useLocalDropStore((s) => s.cancelTransferEntry);
+  const removeIncompleteEntry = useLocalDropStore((s) => s.removeIncompleteEntry);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
   const isMockMode = useLocalDropStore((s) => s.isMockMode);
   const applyDemoScene = useLocalDropStore((s) => s.applyDemoScene);
@@ -298,6 +343,7 @@ export function Timeline({ entries }: TimelineProps) {
                             entry={entry}
                             onRetry={(id) => void retryTransferEntry(id)}
                             onCancel={(sid) => void cancelTransferEntry(sid)}
+                            onRemoveIncomplete={(id) => void removeIncompleteEntry(id)}
                           />
                           <span
                             aria-hidden="true"
@@ -315,7 +361,9 @@ export function Timeline({ entries }: TimelineProps) {
                             ? 'bg-accent'
                             : entry.status === 'failed'
                               ? 'border-error bg-error'
-                              : 'bg-bg'
+                              : entry.status === 'incomplete'
+                                ? 'border-error bg-bg'
+                                : 'bg-bg'
                         }`}
                       />
                     </div>
@@ -331,6 +379,7 @@ export function Timeline({ entries }: TimelineProps) {
                             entry={entry}
                             onRetry={(id) => void retryTransferEntry(id)}
                             onCancel={(sid) => void cancelTransferEntry(sid)}
+                            onRemoveIncomplete={(id) => void removeIncompleteEntry(id)}
                           />
                         </div>
                       ) : null}
@@ -350,13 +399,16 @@ export function Timeline({ entries }: TimelineProps) {
                           ? 'bg-accent'
                           : entry.status === 'failed'
                             ? 'border-error bg-error'
-                            : 'bg-bg'
+                            : entry.status === 'incomplete'
+                              ? 'border-error bg-bg'
+                              : 'bg-bg'
                       }`}
                     />
                     <TimelineItemCard
                       entry={entry}
                       onRetry={(id) => void retryTransferEntry(id)}
                       onCancel={(sid) => void cancelTransferEntry(sid)}
+                      onRemoveIncomplete={(id) => void removeIncompleteEntry(id)}
                     />
                   </div>
                 </li>

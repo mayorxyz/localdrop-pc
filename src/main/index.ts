@@ -7,6 +7,7 @@ import {
   IPC_CHANNELS,
   IncomingDecisionSchema,
   ManualIpInputSchema,
+  RemoveIncompleteSchema,
   SendFilesRequestSchema,
   SettingsSchema,
   type AppBootstrap,
@@ -147,9 +148,14 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle(IPC_CHANNELS.removeIncomplete, async (_event, rawInput: unknown) => {
+    const { sessionId } = RemoveIncompleteSchema.parse(rawInput);
+    return server.removeIncomplete(sessionId);
+  });
+
   ipcMain.handle(IPC_CHANNELS.respondIncoming, (_event, rawInput: unknown) => {
-    const { requestId, accepted } = IncomingDecisionSchema.parse(rawInput);
-    server.resolveIncomingDecision(requestId, accepted);
+    const { requestId, accepted, decisions } = IncomingDecisionSchema.parse(rawInput);
+    server.resolveIncomingDecision(requestId, accepted, decisions);
   });
 
   ipcMain.handle(IPC_CHANNELS.updateSettings, async (_event, rawSettings: unknown) => {
