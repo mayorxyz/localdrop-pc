@@ -1,47 +1,53 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
+import { defineConfig } from 'electron-vite';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
     build: {
       lib: {
-        entry: path.resolve(__dirname, 'src/main/index.ts'),
+        entry: path.resolve(rootDir, 'src/main/index.ts'),
+        formats: ['cjs'],
       },
       rollupOptions: {
         output: {
-          entryFileNames: 'index.js',
+          format: 'cjs',
+          entryFileNames: 'index.cjs',
         },
       },
     },
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
     build: {
       lib: {
-        entry: path.resolve(__dirname, 'src/preload/index.ts'),
+        entry: path.resolve(rootDir, 'src/preload/index.ts'),
+        formats: ['cjs'],
       },
       rollupOptions: {
         output: {
-          entryFileNames: 'index.js',
+          format: 'cjs',
+          entryFileNames: 'index.cjs',
         },
       },
     },
   },
   renderer: {
-    root: __dirname,
+    root: rootDir,
+    base: './',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': rootDir,
       },
     },
     build: {
-      outDir: path.resolve(__dirname, 'out/renderer'),
+      outDir: path.resolve(rootDir, 'out/renderer'),
       rollupOptions: {
-        input: path.resolve(__dirname, 'index.html'),
+        input: path.resolve(rootDir, 'index.html'),
       },
     },
   },

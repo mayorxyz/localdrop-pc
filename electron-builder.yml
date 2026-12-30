@@ -1,17 +1,18 @@
 appId: com.localdrop.desktop
 productName: LocalDrop
+forceCodeSigning: false
 directories:
-  buildResources: build
   output: dist-electron
 files:
   - out/**/*
+  - assets/icon.ico
   - package.json
   - '!**/*.map'
 win:
+  icon: assets/icon.ico
   target:
-    - nsis
-  artifactName: '${productName}-Setup-${version}.${ext}'
-nsis:
-  oneClick: false
-  perMachine: false
-  allowToChangeInstallationDirectory: true
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: '${productName}-Portable-${version}-x64.${ext}'

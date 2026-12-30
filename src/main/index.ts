@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { z } from 'zod';
@@ -31,6 +32,7 @@ function sendToRenderer<T>(channel: string, payload: T): void {
 }
 
 function createWindow(): void {
+  const iconPath = path.join(__dirname, '../../assets/icon.ico');
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -38,9 +40,10 @@ function createWindow(): void {
     minHeight: 640,
     backgroundColor: '#E0E0D8',
     title: 'LocalDrop',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, '../preload/index.js'),
+      preload: path.join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,

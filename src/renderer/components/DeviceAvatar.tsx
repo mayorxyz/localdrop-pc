@@ -1,12 +1,15 @@
 import { Laptop, Monitor, Smartphone, Tablet } from 'lucide-react';
 import { useState } from 'react';
 import type { DeviceType } from '../../shared/protocol';
+import avatarDesktop from '../../assets/images/avatar_desktop_pc_1798656892487.jpg';
+import avatarLaptop from '../../assets/images/avatar_laptop_device_1798656892469.jpg';
+import avatarPhone from '../../assets/images/avatar_phone_device_1798656892458.jpg';
 
 const DEVICE_AVATAR_MAP: Record<DeviceType, string> = {
-  desktop: '/src/assets/images/avatar_desktop_pc_1798656892487.jpg',
-  laptop: '/src/assets/images/avatar_laptop_device_1798656892469.jpg',
-  phone: '/src/assets/images/avatar_phone_device_1798656892458.jpg',
-  tablet: '/src/assets/images/avatar_laptop_device_1798656892469.jpg',
+  desktop: avatarDesktop,
+  laptop: avatarLaptop,
+  phone: avatarPhone,
+  tablet: avatarLaptop,
 };
 
 interface DeviceAvatarProps {
