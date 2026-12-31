@@ -180,7 +180,7 @@ export class LocalDropDiscovery {
         code === 'EADDRINUSE'
           ? `UDP port ${this.discoveryPort} is already in use by another app. Close it and restart discovery.`
           : code === 'EACCES'
-            ? `Permission denied on UDP port ${this.discoveryPort}. Check Windows Firewall permissions.`
+            ? `UDP port ${this.discoveryPort} is already in use or blocked by permissions. Close any other copy of localdrop and check Windows Firewall permissions.`
             : err instanceof Error
               ? `Could not start LAN discovery on UDP ${this.discoveryPort}: ${err.message}`
               : `Could not start LAN discovery on UDP ${this.discoveryPort}.`;

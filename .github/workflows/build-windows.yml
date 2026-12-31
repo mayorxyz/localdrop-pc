@@ -34,26 +34,40 @@ jobs:
       - name: Build Electron app (electron-vite)
         run: npm run electron:build
 
-      - name: Package portable Windows x64 executable
-        run: npx electron-builder --win portable --x64 --publish never
+      - name: Package Windows x64 installer and portable executable
+        run: npx electron-builder --win nsis portable --x64 --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Verify portable executable exists
+      - name: Verify installer and portable executables exist
         shell: pwsh
         run: |
-          $exeFiles = Get-ChildItem -Path "dist-electron" -Filter "*.exe" -File -ErrorAction SilentlyContinue
-          if (-not $exeFiles -or $exeFiles.Count -eq 0) {
-            Write-Error "No .exe file was generated in dist-electron/"
+          $version = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
+          $expected = @(
+            "LocalDrop-Setup-$version.exe",
+            "LocalDrop-Portable-$version.exe"
+          )
+          $missing = @()
+          foreach ($name in $expected) {
+            $fullPath = Join-Path "dist-electron" $name
+            if (Test-Path -Path $fullPath -PathType Leaf) {
+              $item = Get-Item -Path $fullPath
+              Write-Host "Found executable: $($item.FullName) ($([math]::Round($item.Length / 1MB, 1)) MB)"
+            } else {
+              $missing += $name
+            }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error "Missing expected artifact(s) in dist-electron/: $($missing -join ', ')"
+            Get-ChildItem -Path "dist-electron" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  Present: $($_.Name)" }
             exit 1
           }
-          $exeFiles | ForEach-Object {
-            Write-Host "Found executable: $($_.FullName) ($([math]::Round($_.Length / 1MB, 1)) MB)"
-          }
 
-      - name: Upload LocalDrop-Windows artifact
+      - name: Upload LocalDrop-Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LocalDrop-Windows
-          path: dist-electron/*.exe
+          path: |
+            dist-electron/LocalDrop-Setup-*.exe
+            dist-electron/LocalDrop-Portable-*.exe
           if-no-files-found: error
