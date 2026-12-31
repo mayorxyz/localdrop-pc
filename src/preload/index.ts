@@ -1,17 +1,21 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
   IPC_CHANNELS,
+  type ActiveStreamSession,
   type AppBootstrap,
   type AppSettings,
   type DiscoveryStatus,
   type DuplicatePolicy,
   type FirewallStatus,
   type IncomingRequest,
+  type IncomingStreamRequest,
   type LocalDropBridge,
   type PeerDevice,
   type PickedFolderResult,
   type PickedLocalFile,
   type SendFilesRequest,
+  type StartStreamInput,
+  type StreamEvent,
   type TransferProgressEvent,
 } from '../shared/protocol';
 
@@ -34,6 +38,10 @@ const bridge: LocalDropBridge = {
 
   pickFolder(): Promise<PickedFolderResult | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.pickFolder);
+  },
+
+  pickMediaFile(): Promise<PickedLocalFile | null> {
+    return ipcRenderer.invoke(IPC_CHANNELS.pickMediaFile);
   },
 
   pickDirectory(defaultPath?: string): Promise<string | null> {
@@ -73,6 +81,21 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.respondIncoming, { requestId, accepted, decisions });
   },
 
+  startStream(input: StartStreamInput): Promise<ActiveStreamSession> {
+    return ipcRenderer.invoke(IPC_CHANNELS.startStream, input);
+  },
+
+  stopStream(streamId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.stopStream, { streamId });
+  },
+
+  respondIncomingStream(
+    streamId: string,
+    accepted: boolean
+  ): Promise<{ opened: boolean; error?: string }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.respondIncomingStream, { streamId, accepted });
+  },
+
   updateSettings(settings: AppSettings): Promise<AppSettings> {
     return ipcRenderer.invoke(IPC_CHANNELS.updateSettings, settings);
   },
@@ -103,6 +126,19 @@ const bridge: LocalDropBridge = {
       callback(payload);
     ipcRenderer.on(IPC_CHANNELS.onTransferEvent, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.onTransferEvent, listener);
+  },
+
+  onIncomingStreamRequest(callback: (req: IncomingStreamRequest) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, req: IncomingStreamRequest) =>
+      callback(req);
+    ipcRenderer.on(IPC_CHANNELS.onIncomingStreamRequest, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onIncomingStreamRequest, listener);
+  },
+
+  onStreamEvent(callback: (event: StreamEvent) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, event: StreamEvent) => callback(event);
+    ipcRenderer.on(IPC_CHANNELS.onStreamEvent, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onStreamEvent, listener);
   },
 
   onServerStatus(

@@ -159,6 +159,63 @@ export class LocalDropClient {
   }
 
   /**
+   * Sends POST /stream-request { id, name, streamId, fileName, size, mime, url }
+   * to the receiver. Resolves with accepted status or throws clear reason.
+   */
+  async sendStreamRequest(params: {
+    ip: string;
+    port: number;
+    payload: {
+      id: string;
+      name: string;
+      streamId: string;
+      fileName: string;
+      size: number;
+      mime: string;
+      url: string;
+    };
+    timeoutMs?: number;
+  }): Promise<{ accepted: boolean; statusCode: number; reason?: string }> {
+    const safeIp = Ipv4Schema.parse(params.ip);
+    const res = await httpPostJson(
+      `http://${safeIp}:${params.port}/stream-request`,
+      params.payload,
+      { timeoutMs: params.timeoutMs ?? 35_000, agent: this.httpAgent }
+    );
+    if (res.statusCode === 200) {
+      return { accepted: true, statusCode: 200 };
+    }
+    const reason =
+      res.body &&
+      typeof res.body === 'object' &&
+      'reason' in res.body &&
+      typeof (res.body as { reason?: unknown }).reason === 'string'
+        ? (res.body as { reason: string }).reason
+        : res.statusCode === 403
+          ? 'Stream declined by recipient.'
+          : res.statusCode === 408
+            ? 'Stream request expired after 30s.'
+            : `Stream request rejected (status ${res.statusCode}).`;
+    return { accepted: false, statusCode: res.statusCode, reason };
+  }
+
+  /**
+   * Sends POST /stream-stop { streamId } to notify the other device.
+   */
+  async sendStreamStop(ip: string, port: number, streamId: string): Promise<void> {
+    const safeIp = Ipv4Schema.parse(ip);
+    try {
+      await httpPostJson(
+        `http://${safeIp}:${port}/stream-stop`,
+        { streamId },
+        { timeoutMs: 4_000, agent: this.httpAgent }
+      );
+    } catch {
+      // Peer may already be offline or unreachable
+    }
+  }
+
+  /**
    * QR fallback connect flow:
    *  1. Parse {"app":"droplink","ips":[...],"port":45455,"id":"...","name":"..."}
    *  2. Try each IP via GET /info (returns discovery JSON)

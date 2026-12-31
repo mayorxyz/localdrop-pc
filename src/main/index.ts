@@ -9,22 +9,34 @@ import {
   DISCOVERY_PORT,
   IPC_CHANNELS,
   IncomingDecisionSchema,
+  IncomingStreamDecisionSchema,
   QrConnectInputSchema,
   RemoveIncompleteSchema,
   SendFilesRequestSchema,
   SettingsSchema,
+  StartStreamInputSchema,
+  StreamStopSchema,
+  type ActiveStreamSession,
   type AppBootstrap,
   type DiscoveryStatus,
   type FirewallStatus,
   type IncomingRequest,
+  type IncomingStreamRequest,
   type PeerDevice,
+  type StreamEvent,
   type TransferProgressEvent,
 } from '../shared/protocol';
 import { LocalDropClient } from './client';
-import { LocalDropDiscovery } from './discovery';
+import { listActiveIpv4Interfaces, LocalDropDiscovery } from './discovery';
 import { allowWindowsFirewall, checkWindowsFirewall } from './firewall';
 import { LocalDropServer } from './server';
 import { MainStateStore } from './state';
+import {
+  cleanupAllStreamPlaylists,
+  cleanupStreamPlaylist,
+  createTempM3uPlaylist,
+  NO_PLAYER_MESSAGE,
+} from './streamPlayer';
 
 let mainWindow: BrowserWindow | null = null;
 let stateStore: MainStateStore;
@@ -46,6 +58,38 @@ let firewallStatus: FirewallStatus = {
 };
 let isCleaningUp = false;
 let cleanupDone = false;
+const pendingIncomingStreams = new Map<string, IncomingStreamRequest>();
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split('.').map(Number);
+  if (
+    parts.length !== 4 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
+    return null;
+  }
+  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+/**
+ * Picks the local IPv4 address reachable by receiverIp (same subnet first)
+ * so PC↔mobile streaming works on Wi-Fi, Ethernet, and hotspots alike.
+ */
+function selectReachableLocalIp(receiverIp: string): string {
+  if (receiverIp === '127.0.0.1') return '127.0.0.1';
+  const targetInt = ipv4ToInt(receiverIp);
+  const ifaces = listActiveIpv4Interfaces(false);
+  if (targetInt !== null) {
+    for (const iface of ifaces) {
+      const addrInt = ipv4ToInt(iface.address);
+      const maskInt = ipv4ToInt(iface.netmask);
+      if (addrInt !== null && maskInt !== null && (addrInt & maskInt) === (targetInt & maskInt)) {
+        return iface.address;
+      }
+    }
+  }
+  return ifaces[0]?.address ?? stateStore.getLocalDevice().ips[0] ?? stateStore.getLocalDevice().ip;
+}
 
 function sendToRenderer<T>(channel: string, payload: T): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -206,6 +250,170 @@ function registerIpcHandlers(): void {
     server.resolveIncomingDecision(requestId, accepted, decisions);
   });
 
+  ipcMain.handle(IPC_CHANNELS.pickMediaFile, async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose video or audio file to stream',
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Video & Audio',
+          extensions: [
+            'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', 'ts', 'm2ts', '3gp',
+            'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'oga', 'opus', 'wma',
+          ],
+        },
+        { name: 'Video', extensions: ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', 'ts', 'm2ts', '3gp'] },
+        { name: 'Audio', extensions: ['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'oga', 'opus', 'wma'] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const items = await client.inspectLocalPaths([result.filePaths[0]]);
+    return items[0] ?? null;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startStream, async (_event, rawInput: unknown): Promise<ActiveStreamSession> => {
+    const input = StartStreamInputSchema.parse(rawInput);
+    const localDevice = stateStore.getLocalDevice();
+    const hostForUrl = selectReachableLocalIp(input.ip);
+    const { session: hostedSession } = await server.registerHostedStream({
+      filePath: input.filePath,
+      hostForUrl,
+      peerId: input.peerId,
+      peerName: input.peerName,
+      peerType: input.peerType,
+      peerIp: input.ip,
+      peerPort: input.port,
+    });
+
+    // Notify renderer immediately that we are waiting for receiver approval
+    sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+      type: 'outgoing-updated',
+      streamId: hostedSession.streamId,
+      session: hostedSession,
+    });
+
+    // Wait for Accept (200) / Decline (403) / Expire (408) in background so Stop works immediately
+    void (async () => {
+      try {
+        const result = await client.sendStreamRequest({
+          ip: input.ip,
+          port: input.port,
+          payload: {
+            id: localDevice.id,
+            name: localDevice.name,
+            streamId: hostedSession.streamId,
+            fileName: hostedSession.fileName,
+            size: hostedSession.size,
+            mime: hostedSession.mime,
+            url: hostedSession.url,
+          },
+        });
+
+        if (result.accepted) {
+          sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+            type: 'outgoing-updated',
+            streamId: hostedSession.streamId,
+            session: { ...hostedSession, status: 'active' },
+          });
+        } else {
+          server.stopHostedStream(hostedSession.streamId);
+          sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+            type: 'outgoing-updated',
+            streamId: hostedSession.streamId,
+            session: {
+              ...hostedSession,
+              status: result.statusCode === 408 ? 'expired' : result.statusCode === 403 ? 'declined' : 'stopped',
+              errorMessage: result.reason,
+            },
+            message: result.reason,
+          });
+        }
+      } catch (err) {
+        server.stopHostedStream(hostedSession.streamId);
+        const msg = err instanceof Error ? err.message : 'Unable to reach device to start stream.';
+        sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+          type: 'outgoing-updated',
+          streamId: hostedSession.streamId,
+          session: { ...hostedSession, status: 'error', errorMessage: msg },
+          message: msg,
+        });
+      }
+    })();
+
+    return hostedSession;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.stopStream, async (_event, rawInput: unknown) => {
+    const { streamId } = StreamStopSchema.parse(rawInput);
+
+    // Case 1: stopping a stream we are hosting (sender)
+    const hosted = server.stopHostedStream(streamId);
+    if (hosted.stopped) {
+      if (hosted.peerIp && hosted.peerPort) {
+        await client.sendStreamStop(hosted.peerIp, hosted.peerPort, streamId);
+      }
+      sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+        type: 'outgoing-stopped',
+        streamId,
+        message: 'Stream stopped.',
+      });
+      return;
+    }
+
+    // Case 2: stopping a stream we accepted (receiver)
+    const received = server.getActiveReceivedStream(streamId);
+    if (received) {
+      server.removeActiveReceivedStream(streamId);
+      await cleanupStreamPlaylist(streamId);
+      await client.sendStreamStop(received.peerIp, received.peerPort, streamId);
+      sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+        type: 'incoming-stopped',
+        streamId,
+        message: 'Stream stopped.',
+      });
+      return;
+    }
+
+    // Case 3: stopping/declining a pending incoming request
+    if (pendingIncomingStreams.has(streamId)) {
+      pendingIncomingStreams.delete(streamId);
+      server.resolveIncomingStreamDecision(streamId, false);
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.respondIncomingStream, async (_event, rawInput: unknown) => {
+    const { streamId, accepted } = IncomingStreamDecisionSchema.parse(rawInput);
+    const req = pendingIncomingStreams.get(streamId);
+    pendingIncomingStreams.delete(streamId);
+
+    const resolved = server.resolveIncomingStreamDecision(streamId, accepted);
+    if (!accepted || !resolved || !req) {
+      return { opened: false };
+    }
+
+    try {
+      const m3uPath = await createTempM3uPlaylist(req.url, req.fileName, streamId);
+      const openErr = await shell.openPath(m3uPath);
+      if (openErr) {
+        sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+          type: 'open-player-error',
+          streamId,
+          message: NO_PLAYER_MESSAGE,
+        });
+        return { opened: false, error: NO_PLAYER_MESSAGE };
+      }
+      return { opened: true };
+    } catch {
+      sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+        type: 'open-player-error',
+        streamId,
+        message: NO_PLAYER_MESSAGE,
+      });
+      return { opened: false, error: NO_PLAYER_MESSAGE };
+    }
+  });
+
   ipcMain.handle(IPC_CHANNELS.updateSettings, async (_event, rawSettings: unknown) => {
     const prevPort = stateStore.getSettings().port;
     const validated = SettingsSchema.parse(rawSettings);
@@ -272,6 +480,17 @@ if (!singleInstance) {
       onTransferEvent: (event: TransferProgressEvent) => {
         sendToRenderer(IPC_CHANNELS.onTransferEvent, event);
       },
+      onIncomingStreamRequest: (req: IncomingStreamRequest) => {
+        pendingIncomingStreams.set(req.streamId, req);
+        sendToRenderer(IPC_CHANNELS.onIncomingStreamRequest, req);
+      },
+      onStreamEvent: (event: StreamEvent) => {
+        if (event.type === 'incoming-stopped' || event.type === 'incoming-expired') {
+          pendingIncomingStreams.delete(event.streamId);
+          void cleanupStreamPlaylist(event.streamId);
+        }
+        sendToRenderer(IPC_CHANNELS.onStreamEvent, event);
+      },
       onPeerHello: (peer: PeerDevice) => {
         discovery?.upsertQrDevice(peer);
       },
@@ -329,7 +548,7 @@ if (!singleInstance) {
     void (async () => {
       try {
         client.close();
-        await Promise.all([discovery?.stop(), server?.stop()]);
+        await Promise.all([discovery?.stop(), server?.stop(), cleanupAllStreamPlaylists()]);
       } finally {
         cleanupDone = true;
         app.quit();

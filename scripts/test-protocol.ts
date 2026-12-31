@@ -24,6 +24,10 @@ import {
   reserveFileInsideFolder,
   reserveUniqueFolder,
 } from '../src/main/storage';
+import {
+  cleanupStreamPlaylist,
+  createTempM3uPlaylist,
+} from '../src/main/streamPlayer';
 import { sanitizeRelativePath } from '../src/shared/format';
 import {
   APP_ID,
@@ -34,7 +38,9 @@ import {
   SettingsSchema,
   type DuplicatePolicy,
   type IncomingRequest,
+  type IncomingStreamRequest,
   type PeerDevice,
+  type StreamEvent,
   type TransferProgressEvent,
 } from '../src/shared/protocol';
 
@@ -896,6 +902,357 @@ async function main(): Promise<void> {
       '32-char device name must be accepted'
     );
     console.log('PASS 15: Default Downloads/LocalDrop creation/reuse, fallback notice, and 32-char device name validation verified');
+
+    // 16. LAN media streaming: both directions (PC -> Mobile & Mobile -> PC),
+    // HTTP Range seeking (206/416), HEAD, MIME/Content-Length, key/path security,
+    // Accept (200), Decline (403), Expiry (408), Stop (/stream-stop), and temp .m3u
+    const mediaDir = path.join(tmpRoot, 'media');
+    const pcDlDir = path.join(tmpRoot, 'pc-stream-dl');
+    const mobileDlDir = path.join(tmpRoot, 'mobile-stream-dl');
+    await fs.promises.mkdir(mediaDir, { recursive: true });
+    await fs.promises.mkdir(pcDlDir, { recursive: true });
+    await fs.promises.mkdir(mobileDlDir, { recursive: true });
+
+    const sampleVideoBytes = crypto.randomBytes(64 * 1024 + 321); // >64KB non-aligned
+    const sampleAudioBytes = crypto.randomBytes(32 * 1024 + 77);
+    const sampleVideoPath = path.join(mediaDir, 'vacation clip.mp4');
+    const sampleAudioPath = path.join(mediaDir, 'podcast.mp3');
+    await fs.promises.writeFile(sampleVideoPath, sampleVideoBytes);
+    await fs.promises.writeFile(sampleAudioPath, sampleAudioBytes);
+
+    let mobileStreamDecision: 'accept' | 'decline' | 'expire' = 'accept';
+    let pcStreamDecision: 'accept' | 'decline' | 'expire' = 'accept';
+    const mobileStreamEvents: StreamEvent[] = [];
+    const pcStreamEvents: StreamEvent[] = [];
+    const pcAcceptedStreams: IncomingStreamRequest[] = [];
+    const mobileAcceptedStreams: IncomingStreamRequest[] = [];
+
+    const streamPcServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'stream-pc-1', name: 'PC Streamer', type: 'desktop', os: 'Windows', port: 47551 }),
+      getSettings: () => ({
+        deviceName: 'PC Streamer',
+        deviceType: 'desktop',
+        downloadDir: pcDlDir,
+        port: 47551,
+        maxConcurrentFiles: 4,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      onIncomingRequest: () => {},
+      onTransferEvent: () => {},
+      onIncomingStreamRequest: (req) => {
+        if (pcStreamDecision === 'accept') {
+          setTimeout(() => streamPcServer.resolveIncomingStreamDecision(req.streamId, true), 15);
+        } else if (pcStreamDecision === 'decline') {
+          setTimeout(() => streamPcServer.resolveIncomingStreamDecision(req.streamId, false), 15);
+        }
+      },
+      onStreamAccepted: (req) => pcAcceptedStreams.push(req),
+      onStreamEvent: (ev) => pcStreamEvents.push(ev),
+      streamRequestTimeoutMs: 250,
+    });
+
+    const streamMobileServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'stream-mob-1', name: 'Phone Streamer', type: 'phone', os: 'Android', port: 47552 }),
+      getSettings: () => ({
+        deviceName: 'Phone Streamer',
+        deviceType: 'phone',
+        downloadDir: mobileDlDir,
+        port: 47552,
+        maxConcurrentFiles: 4,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      onIncomingRequest: () => {},
+      onTransferEvent: () => {},
+      onIncomingStreamRequest: (req) => {
+        if (mobileStreamDecision === 'accept') {
+          setTimeout(() => streamMobileServer.resolveIncomingStreamDecision(req.streamId, true), 15);
+        } else if (mobileStreamDecision === 'decline') {
+          setTimeout(() => streamMobileServer.resolveIncomingStreamDecision(req.streamId, false), 15);
+        }
+      },
+      onStreamAccepted: (req) => mobileAcceptedStreams.push(req),
+      onStreamEvent: (ev) => mobileStreamEvents.push(ev),
+      streamRequestTimeoutMs: 250,
+    });
+
+    const httpFetch = (
+      url: string,
+      options: { method?: string; headers?: Record<string, string> } = {}
+    ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> =>
+      new Promise((resolve, reject) => {
+        const parsed = new URL(url);
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: options.method ?? 'GET',
+            headers: options.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              })
+            );
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    await streamPcServer.start(47551);
+    await streamMobileServer.start(47552);
+    const streamClient = new LocalDropClient();
+
+    try {
+      // --- Direction 1: PC -> Mobile (video/mp4) ---
+      const pcHosted = await streamPcServer.registerHostedStream({
+        filePath: sampleVideoPath,
+        hostForUrl: '127.0.0.1',
+        peerId: 'stream-mob-1',
+        peerName: 'Phone Streamer',
+        peerType: 'phone',
+        peerIp: '127.0.0.1',
+        peerPort: 47552,
+      });
+
+      const reqPcToMob = await streamClient.sendStreamRequest({
+        ip: '127.0.0.1',
+        port: 47552,
+        payload: {
+          id: 'stream-pc-1',
+          name: 'PC Streamer',
+          streamId: pcHosted.session.streamId,
+          fileName: pcHosted.session.fileName,
+          size: pcHosted.session.size,
+          mime: pcHosted.session.mime,
+          url: pcHosted.session.url,
+        },
+        timeoutMs: 3000,
+      });
+      assert.equal(reqPcToMob.accepted, true, 'PC -> Mobile stream request should be accepted');
+      assert.equal(reqPcToMob.statusCode, 200);
+      assert.equal(mobileAcceptedStreams.length, 1);
+
+      // HEAD probe
+      const headRes = await httpFetch(pcHosted.session.url, { method: 'HEAD' });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers['content-type'], 'video/mp4');
+      assert.equal(headRes.headers['accept-ranges'], 'bytes');
+      assert.equal(Number(headRes.headers['content-length']), sampleVideoBytes.length);
+      assert.equal(headRes.body.length, 0);
+
+      // Full GET (200)
+      const fullRes = await httpFetch(pcHosted.session.url);
+      assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers['content-type'], 'video/mp4');
+      assert.equal(Number(fullRes.headers['content-length']), sampleVideoBytes.length);
+      assert.equal(fullRes.body.equals(sampleVideoBytes), true);
+
+      // Range seek: start slice (0-1023)
+      const r1 = await httpFetch(pcHosted.session.url, { headers: { Range: 'bytes=0-1023' } });
+      assert.equal(r1.status, 206);
+      assert.equal(r1.headers['content-range'], `bytes 0-1023/${sampleVideoBytes.length}`);
+      assert.equal(Number(r1.headers['content-length']), 1024);
+      assert.equal(r1.body.equals(sampleVideoBytes.subarray(0, 1024)), true);
+
+      // Range seek: middle slice (16384-24575)
+      const r2 = await httpFetch(pcHosted.session.url, { headers: { Range: 'bytes=16384-24575' } });
+      assert.equal(r2.status, 206);
+      assert.equal(r2.headers['content-range'], `bytes 16384-24575/${sampleVideoBytes.length}`);
+      assert.equal(Number(r2.headers['content-length']), 8192);
+      assert.equal(r2.body.equals(sampleVideoBytes.subarray(16384, 24576)), true);
+
+      // Range seek: open-ended (60000-)
+      const r3 = await httpFetch(pcHosted.session.url, { headers: { Range: 'bytes=60000-' } });
+      assert.equal(r3.status, 206);
+      assert.equal(
+        r3.headers['content-range'],
+        `bytes 60000-${sampleVideoBytes.length - 1}/${sampleVideoBytes.length}`
+      );
+      assert.equal(r3.body.equals(sampleVideoBytes.subarray(60000)), true);
+
+      // Range seek: suffix (-512)
+      const r4 = await httpFetch(pcHosted.session.url, { headers: { Range: 'bytes=-512' } });
+      assert.equal(r4.status, 206);
+      assert.equal(
+        r4.headers['content-range'],
+        `bytes ${sampleVideoBytes.length - 512}-${sampleVideoBytes.length - 1}/${sampleVideoBytes.length}`
+      );
+      assert.equal(r4.body.equals(sampleVideoBytes.subarray(sampleVideoBytes.length - 512)), true);
+
+      // Invalid out-of-range -> 416
+      const rBad = await httpFetch(pcHosted.session.url, {
+        headers: { Range: `bytes=${sampleVideoBytes.length + 50}-` },
+      });
+      assert.equal(rBad.status, 416);
+
+      // Security: missing key, wrong key, wrong filename, traversal
+      const baseNoKey = pcHosted.session.url.split('?')[0];
+      assert.equal((await httpFetch(baseNoKey)).status, 403, 'Missing key must return 403');
+      assert.equal((await httpFetch(`${baseNoKey}?key=wrong_key_1234567890`)).status, 403, 'Wrong key must return 403');
+      assert.equal(
+        (await httpFetch(`http://127.0.0.1:47551/stream/${pcHosted.session.streamId}/other.mp4?key=${encodeURIComponent(pcHosted.key)}`)).status,
+        404,
+        'Different filename must return 404'
+      );
+      assert.equal(
+        (await httpFetch(`http://127.0.0.1:47551/stream/${pcHosted.session.streamId}/..%2Fsecret.txt?key=${encodeURIComponent(pcHosted.key)}`)).status,
+        404,
+        'Traversal filename must return 404'
+      );
+
+      // Invalid URL on POST /stream-request -> 400
+      const badUrlRes = await streamClient.sendStreamRequest({
+        ip: '127.0.0.1',
+        port: 47552,
+        payload: {
+          id: 'stream-pc-1',
+          name: 'PC Streamer',
+          streamId: 'st-badurl01',
+          fileName: 'evil.mp4',
+          size: 100,
+          mime: 'video/mp4',
+          url: 'file:///etc/passwd',
+        },
+        timeoutMs: 2000,
+      });
+      assert.equal(badUrlRes.statusCode, 400);
+
+      // Sender Stop disables URL and notifies receiver
+      streamPcServer.stopHostedStream(pcHosted.session.streamId);
+      await streamClient.sendStreamStop('127.0.0.1', 47552, pcHosted.session.streamId);
+      assert.equal((await httpFetch(pcHosted.session.url)).status, 404, 'Stopped stream URL must return 404');
+      assert.ok(
+        mobileStreamEvents.some((e) => e.type === 'incoming-stopped' && e.streamId === pcHosted.session.streamId),
+        'Receiver must be notified on POST /stream-stop'
+      );
+
+      // --- Direction 2: Mobile -> PC (audio/mpeg + temp .m3u) ---
+      const mobHosted = await streamMobileServer.registerHostedStream({
+        filePath: sampleAudioPath,
+        hostForUrl: '127.0.0.1',
+        peerId: 'stream-pc-1',
+        peerName: 'PC Streamer',
+        peerType: 'desktop',
+        peerIp: '127.0.0.1',
+        peerPort: 47551,
+      });
+      const reqMobToPc = await streamClient.sendStreamRequest({
+        ip: '127.0.0.1',
+        port: 47551,
+        payload: {
+          id: 'stream-mob-1',
+          name: 'Phone Streamer',
+          streamId: mobHosted.session.streamId,
+          fileName: mobHosted.session.fileName,
+          size: mobHosted.session.size,
+          mime: mobHosted.session.mime,
+          url: mobHosted.session.url,
+        },
+        timeoutMs: 3000,
+      });
+      assert.equal(reqMobToPc.accepted, true, 'Mobile -> PC stream request should be accepted');
+      assert.equal(pcAcceptedStreams.length, 1);
+
+      // Verify PC temp .m3u playlist points cleanly at the mobile stream URL
+      const m3uPath = await createTempM3uPlaylist(
+        mobHosted.session.url,
+        mobHosted.session.fileName,
+        mobHosted.session.streamId,
+        tmpRoot
+      );
+      const m3uText = await fs.promises.readFile(m3uPath, 'utf8');
+      assert.ok(m3uText.startsWith('#EXTM3U\n'));
+      assert.ok(m3uText.includes('podcast.mp3'));
+      assert.ok(m3uText.includes(mobHosted.session.url));
+      await cleanupStreamPlaylist(mobHosted.session.streamId);
+      assert.equal(fs.existsSync(m3uPath), false, 'Temp .m3u must be removed on cleanup');
+
+      // Seek audio stream from mobile server (middle byte range)
+      const audioSeek = await httpFetch(mobHosted.session.url, { headers: { Range: 'bytes=4096-8191' } });
+      assert.equal(audioSeek.status, 206);
+      assert.equal(audioSeek.headers['content-type'], 'audio/mpeg');
+      assert.equal(audioSeek.body.equals(sampleAudioBytes.subarray(4096, 8192)), true);
+
+      // Receiver stops mobile stream -> mobile stops hosting & URL returns 404
+      await streamClient.sendStreamStop('127.0.0.1', 47552, mobHosted.session.streamId);
+      assert.ok(
+        mobileStreamEvents.some((e) => e.type === 'outgoing-stopped' && e.streamId === mobHosted.session.streamId),
+        'Sender must be notified when receiver sends POST /stream-stop'
+      );
+      assert.equal((await httpFetch(mobHosted.session.url)).status, 404);
+
+      // Decline returns 403
+      mobileStreamDecision = 'decline';
+      const declHosted = await streamPcServer.registerHostedStream({
+        filePath: sampleVideoPath,
+        hostForUrl: '127.0.0.1',
+        peerId: 'stream-mob-1',
+        peerName: 'Phone Streamer',
+        peerType: 'phone',
+        peerIp: '127.0.0.1',
+        peerPort: 47552,
+      });
+      const declRes = await streamClient.sendStreamRequest({
+        ip: '127.0.0.1',
+        port: 47552,
+        payload: {
+          id: 'stream-pc-1',
+          name: 'PC Streamer',
+          streamId: declHosted.session.streamId,
+          fileName: declHosted.session.fileName,
+          size: declHosted.session.size,
+          mime: declHosted.session.mime,
+          url: declHosted.session.url,
+        },
+        timeoutMs: 3000,
+      });
+      assert.equal(declRes.accepted, false);
+      assert.equal(declRes.statusCode, 403, 'Declined stream must return 403');
+      streamPcServer.stopHostedStream(declHosted.session.streamId);
+
+      // Expiry returns 408
+      mobileStreamDecision = 'expire';
+      const expHosted = await streamPcServer.registerHostedStream({
+        filePath: sampleVideoPath,
+        hostForUrl: '127.0.0.1',
+        peerId: 'stream-mob-1',
+        peerName: 'Phone Streamer',
+        peerType: 'phone',
+        peerIp: '127.0.0.1',
+        peerPort: 47552,
+      });
+      const expRes = await streamClient.sendStreamRequest({
+        ip: '127.0.0.1',
+        port: 47552,
+        payload: {
+          id: 'stream-pc-1',
+          name: 'PC Streamer',
+          streamId: expHosted.session.streamId,
+          fileName: expHosted.session.fileName,
+          size: expHosted.session.size,
+          mime: expHosted.session.mime,
+          url: expHosted.session.url,
+        },
+        timeoutMs: 3000,
+      });
+      assert.equal(expRes.accepted, false);
+      assert.equal(expRes.statusCode, 408, 'Expired stream request must return 408');
+      streamPcServer.stopHostedStream(expHosted.session.streamId);
+    } finally {
+      streamClient.close();
+      await Promise.all([streamPcServer.stop(), streamMobileServer.stop()]);
+    }
+
+    console.log('PASS 16: Bidirectional LAN streaming (PC↔Mobile), Range seeking (206/416), security, decline (403), expiry (408), .m3u playlist, and /stream-stop verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

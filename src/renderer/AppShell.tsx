@@ -4,9 +4,11 @@ import { getBridge, isElectronRuntime } from './bridge/runtime';
 import { useLocalDropStore } from './store/useLocalDropStore';
 import { DropOverlay } from './components/DropOverlay';
 import { IncomingRequestModal } from './components/IncomingRequestModal';
+import { IncomingStreamModal } from './components/IncomingStreamModal';
 import { TopBar } from './components/TopBar';
 import { DevicesView } from './components/screens/DevicesView';
 import { SettingsView } from './components/screens/SettingsView';
+import { StreamView } from './components/screens/StreamView';
 import { TransfersView } from './components/screens/TransfersView';
 
 export function AppShell() {
@@ -20,6 +22,8 @@ export function AppShell() {
   const clearPendingDrop = useLocalDropStore((s) => s.clearPendingDrop);
   const declineIncomingRequest = useLocalDropStore((s) => s.declineIncomingRequest);
   const incomingRequest = useLocalDropStore((s) => s.incomingRequest);
+  const declineIncomingStream = useLocalDropStore((s) => s.declineIncomingStream);
+  const incomingStreamRequest = useLocalDropStore((s) => s.incomingStreamRequest);
   const pendingDrop = useLocalDropStore((s) => s.pendingDrop);
   const syncSystemTheme = useLocalDropStore((s) => s.syncSystemTheme);
 
@@ -54,13 +58,21 @@ export function AppShell() {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        if (incomingRequest) void declineIncomingRequest();
+        if (incomingStreamRequest) void declineIncomingStream();
+        else if (incomingRequest) void declineIncomingRequest();
         else if (pendingDrop) clearPendingDrop();
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [incomingRequest, pendingDrop, declineIncomingRequest, clearPendingDrop]);
+  }, [
+    incomingStreamRequest,
+    incomingRequest,
+    pendingDrop,
+    declineIncomingStream,
+    declineIncomingRequest,
+    clearPendingDrop,
+  ]);
 
   // Global window drag-and-drop file handlers
   useEffect(() => {
@@ -137,12 +149,14 @@ export function AppShell() {
 
       <main className="flex-1">
         {activeTab === 'transfers' && <TransfersView />}
+        {activeTab === 'stream' && <StreamView />}
         {activeTab === 'devices' && <DevicesView />}
         {activeTab === 'settings' && <SettingsView />}
       </main>
 
       <DropOverlay />
       <IncomingRequestModal />
+      <IncomingStreamModal />
 
       {toastMessage && (
         <div

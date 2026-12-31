@@ -165,3 +165,57 @@ Responses:
 - Hold a high-performance / low-latency `WifiLock` during active transfers where supported.
 - **Default save location:** Create or reuse `Download/LocalDrop` via `MediaStore` (`RELATIVE_PATH = Environment.DIRECTORY_DOWNLOADS + "/LocalDrop"`) or the Storage Access Framework, without requesting all-files access (`MANAGE_EXTERNAL_STORAGE`). In Settings, show the current **Save location**, allow choosing another folder, persist it without moving old files, and fall back to `Download/LocalDrop` with a user notice if the chosen folder becomes unavailable.
 - **Device name:** Default to the phone model name (`Build.MODEL`), limit to 32 characters, reject empty values, and apply changes immediately to discovery packets and transfers.
+
+---
+
+## 6. LAN Media Streaming (PC ↔ Mobile, No Built-In Player)
+
+Streaming reuses existing UDP `45454` discovery and the existing HTTP server on port `45455` (configurable). Existing file-transfer endpoints are unchanged.
+
+### 6.1 Sender Endpoints & Request
+1. **Serve media file:** `GET` and `HEAD /stream/<streamId>/<fileName>?key=<random key>`
+   - Random `key` (24-byte `base64url`), verified with SHA-256 + constant-time comparison.
+   - Serves **only** the exact registered file (strict filename match, no directory browsing or traversal) directly from disk via streaming (`fs.createReadStream`), never loaded whole into memory.
+   - Sets `Accept-Ranges: bytes`, accurate `Content-Type`, `Content-Length`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
+   - Full HTTP `Range` support:
+     - No `Range` → `200 OK`
+     - Valid single byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`) → `206 Partial Content` with `Content-Range: bytes start-end/total`
+     - Invalid / out-of-bounds range → `416 Range Not Satisfiable`
+   - Wrong/missing `key` → `403 Forbidden`; stopped, unknown stream, or mismatched filename → `404 Not Found`.
+2. **Offer stream:** `POST /stream-request`
+   ```json
+   {
+     "id": "<sender uuid>",
+     "name": "<sender name>",
+     "streamId": "<streamId>",
+     "fileName": "movie.mp4",
+     "size": 104857600,
+     "mime": "video/mp4",
+     "url": "http://<sender-ip>:45455/stream/<streamId>/movie.mp4?key=<random-key>"
+   }
+   ```
+   - URL must be `http://` with an IPv4 host (or `localhost` in tests), path strictly matching `/stream/<streamId>/<fileName>`, and a `key` query parameter.
+
+### 6.2 Receiver Behavior
+- Prompt the user with **Accept** / **Decline** and a 30-second countdown.
+  - **Accept** → `200 OK` `{ "accepted": true, "streamId": "..." }`
+  - **Decline** → `403 Forbidden` `{ "accepted": false, "reason": "Stream declined by recipient." }`
+  - **Expire after 30s** → `408 Request Timeout` `{ "accepted": false, "reason": "Stream request expired." }`
+- After accepting:
+  - **PC (this app):** Writes a temporary `.m3u` playlist (`#EXTM3U` + `#EXTINF` + URL) and opens it with the OS default media player via `shell.openPath()`. If no player can open it, shows an error suggesting installing **VLC media player**.
+  - **Android (separate mobile repo):** Launch an `ACTION_VIEW` intent with the stream URL (`Uri.parse(url)`) and `mime` type (`setDataAndType(uri, mime)`). If no activity resolves (`ActivityNotFoundException`), show an error suggesting installing **VLC**.
+
+### 6.3 Stop & Security
+- Either side can stop at any time.
+  - Sender **Stop** immediately disables the `/stream/...` URL, destroys active disk read streams, and notifies the receiver via `POST /stream-stop`.
+  - Receiver **Stop** deletes the temporary `.m3u` (PC) and sends `POST /stream-stop` to the sender.
+- `POST /stream-stop` body:
+  ```json
+  { "streamId": "<streamId>" }
+  ```
+
+### 6.4 Android Streaming Requirements (separate mobile repo)
+- Keep serving HTTP streams while the screen is off using a **foreground service** (`foregroundServiceType="mediaPlayback"` or `dataSync` with persistent notification and a Stop action).
+- Hold a partial `PowerManager.WakeLock` and high-performance `WifiManager.WifiLock` while a stream is actively served; release both when stopped.
+- Keep local HTTP cleartext traffic enabled (`usesCleartextTraffic="true"` or local-subnet `network_security_config.xml`).
+

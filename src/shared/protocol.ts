@@ -18,6 +18,7 @@ export const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024; // 16 MB: files >= t
 export const STREAM_BUFFER_BYTES = 1024 * 1024; // 1 MB stream buffer (benchmarked 256 KB–4 MB)
 export const PROGRESS_EMIT_INTERVAL_MS = 250; // Max 4 UI progress updates per second
 export const REQUEST_TIMEOUT_MS = 60_000;
+export const STREAM_REQUEST_TIMEOUT_MS = 30_000; // Stream requests expire after 30s
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap for large folder manifests
 
 export const DeviceTypeSchema = z.enum(['desktop', 'laptop', 'phone', 'tablet']);
@@ -361,6 +362,96 @@ export const RemoveIncompleteSchema = z.object({
   sessionId: SafeIdSchema,
 });
 
+/**
+ * Exact POST /stream-request body:
+ * { id, name, streamId, fileName, size, mime, url }
+ */
+export const StreamRequestSchema = z.object({
+  id: SafeIdSchema,
+  name: z.string().min(1).max(64),
+  streamId: SafeIdSchema,
+  fileName: z.string().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mime: z.string().min(1).max(120),
+  url: z.string().url().max(2048),
+});
+export type StreamRequestPayload = z.infer<typeof StreamRequestSchema>;
+
+/**
+ * Exact POST /stream-stop body:
+ * { streamId }
+ */
+export const StreamStopSchema = z.object({
+  streamId: SafeIdSchema,
+});
+export type StreamStopPayload = z.infer<typeof StreamStopSchema>;
+
+export const StartStreamInputSchema = z.object({
+  ip: Ipv4Schema,
+  port: z.number().int().min(1024).max(65535),
+  peerId: SafeIdSchema,
+  peerName: z.string().min(1).max(64),
+  peerType: DeviceTypeSchema,
+  filePath: z.string().min(1).max(1024),
+});
+export type StartStreamInput = z.infer<typeof StartStreamInputSchema>;
+
+export const IncomingStreamDecisionSchema = z.object({
+  streamId: SafeIdSchema,
+  accepted: z.boolean(),
+});
+
+export interface IncomingStreamRequest {
+  streamId: string;
+  senderId: string;
+  senderName: string;
+  senderType: DeviceType;
+  senderIp: string;
+  fileName: string;
+  size: number;
+  mime: string;
+  url: string;
+  requestedAtIso: string;
+  expiresAtMs: number;
+}
+
+export type StreamSessionStatus =
+  | 'waiting'
+  | 'active'
+  | 'stopped'
+  | 'declined'
+  | 'expired'
+  | 'error';
+
+export interface ActiveStreamSession {
+  streamId: string;
+  direction: 'sending' | 'receiving';
+  peerId: string;
+  peerName: string;
+  peerType: DeviceType;
+  peerIp: string;
+  peerPort: number;
+  fileName: string;
+  size: number;
+  mime: string;
+  url: string;
+  status: StreamSessionStatus;
+  startedAtIso: string;
+  errorMessage?: string;
+}
+
+export interface StreamEvent {
+  type:
+    | 'outgoing-updated'
+    | 'outgoing-stopped'
+    | 'incoming-stopped'
+    | 'incoming-expired'
+    | 'open-player-error';
+  streamId: string;
+  session?: ActiveStreamSession;
+  message?: string;
+}
+
 export interface TransferProgressEvent {
   type:
     | 'started'
@@ -408,18 +499,24 @@ export const IPC_CHANNELS = {
   rescanDiscovery: 'localdrop:rescan-discovery',
   pickFiles: 'localdrop:pick-files',
   pickFolder: 'localdrop:pick-folder',
+  pickMediaFile: 'localdrop:pick-media-file',
   pickDirectory: 'localdrop:pick-directory',
   inspectPaths: 'localdrop:inspect-paths',
   sendFiles: 'localdrop:send-files',
   cancelTransfer: 'localdrop:cancel-transfer',
   removeIncomplete: 'localdrop:remove-incomplete',
   respondIncoming: 'localdrop:respond-incoming',
+  startStream: 'localdrop:start-stream',
+  stopStream: 'localdrop:stop-stream',
+  respondIncomingStream: 'localdrop:respond-incoming-stream',
   updateSettings: 'localdrop:update-settings',
   checkFirewall: 'localdrop:check-firewall',
   allowFirewall: 'localdrop:allow-firewall',
   onDevicesUpdated: 'localdrop:event-devices-updated',
   onIncomingRequest: 'localdrop:event-incoming-request',
   onTransferEvent: 'localdrop:event-transfer',
+  onIncomingStreamRequest: 'localdrop:event-incoming-stream-request',
+  onStreamEvent: 'localdrop:event-stream',
   onServerStatus: 'localdrop:event-server-status',
   onDiscoveryStatus: 'localdrop:event-discovery-status',
   onSaveLocationNotice: 'localdrop:event-save-location-notice',
@@ -434,6 +531,7 @@ export interface LocalDropBridge {
   rescanDiscovery(): Promise<void>;
   pickFiles(): Promise<PickedLocalFile[]>;
   pickFolder(): Promise<PickedFolderResult | null>;
+  pickMediaFile(): Promise<PickedLocalFile | null>;
   pickDirectory(defaultPath?: string): Promise<string | null>;
   inspectPaths(paths: string[]): Promise<PickedLocalFile[]>;
   getPathForFile(file: File): string | null;
@@ -445,12 +543,20 @@ export interface LocalDropBridge {
     accepted: boolean,
     decisions?: Record<string, DuplicatePolicy>
   ): Promise<void>;
+  startStream(input: StartStreamInput): Promise<ActiveStreamSession>;
+  stopStream(streamId: string): Promise<void>;
+  respondIncomingStream(
+    streamId: string,
+    accepted: boolean
+  ): Promise<{ opened: boolean; error?: string }>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
   checkFirewall(): Promise<FirewallStatus>;
   allowFirewall(): Promise<FirewallStatus>;
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void;
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void;
   onTransferEvent(callback: (event: TransferProgressEvent) => void): () => void;
+  onIncomingStreamRequest(callback: (req: IncomingStreamRequest) => void): () => void;
+  onStreamEvent(callback: (event: StreamEvent) => void): () => void;
   onServerStatus(
     callback: (status: { listening: boolean; port: number; error?: string }) => void
   ): () => void;

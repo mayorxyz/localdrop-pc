@@ -11,6 +11,7 @@ import {
   DISCOVERY_MULTICAST_GROUP,
   DISCOVERY_PORT,
   MAX_CONCURRENT_FILES,
+  type ActiveStreamSession,
   type ActiveTransfer,
   type AppSettings,
   type DiscoveryStatus,
@@ -19,17 +20,19 @@ import {
   type FileMeta,
   type FirewallStatus,
   type IncomingRequest,
+  type IncomingStreamRequest,
   type LocalDeviceIdentity,
   type PeerDevice,
   type PickedFolderResult,
   type PickedLocalFile,
   type SessionTransferEntry,
+  type StreamEvent,
   type TransferProgressEvent,
   type TransferStatus,
 } from '../../shared/protocol';
 import { getBridge, isElectronRuntime } from '../bridge/runtime';
 
-export type NavTab = 'transfers' | 'devices' | 'settings';
+export type NavTab = 'transfers' | 'stream' | 'devices' | 'settings';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type FilterKey =
   | 'all'
@@ -97,6 +100,10 @@ interface LocalDropState {
   transfers: SessionTransferEntry[];
   activeTransfer: ActiveTransfer | null;
   incomingRequest: IncomingRequest | null;
+  selectedMediaFile: PickedLocalFile | null;
+  activeStream: ActiveStreamSession | null;
+  incomingStreamRequest: IncomingStreamRequest | null;
+  streamPlayerError: string | null;
   isDraggingFiles: boolean;
   pendingDrop: PendingDrop | null;
   toastMessage: string | null;
@@ -129,6 +136,15 @@ interface LocalDropState {
   // Incoming request
   acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
   declineIncomingRequest: () => Promise<void>;
+
+  // LAN media streaming (no built-in player)
+  pickMediaFile: () => Promise<void>;
+  clearMediaFile: () => void;
+  startStreamToDevice: (deviceId: string) => Promise<void>;
+  stopActiveStream: () => Promise<void>;
+  acceptIncomingStream: () => Promise<void>;
+  declineIncomingStream: () => Promise<void>;
+  clearStreamError: () => void;
 
   // Drag-and-drop, file & folder pickers
   setDraggingFiles: (dragging: boolean) => void;
@@ -193,6 +209,10 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   transfers: [],
   activeTransfer: null,
   incomingRequest: null,
+  selectedMediaFile: null,
+  activeStream: null,
+  incomingStreamRequest: null,
+  streamPlayerError: null,
   isDraggingFiles: false,
   pendingDrop: null,
   toastMessage: null,
@@ -228,6 +248,65 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         downloadDirNotice: notice,
         toastMessage: notice,
       }));
+    });
+    const unsubIncomingStream = activeBridge.onIncomingStreamRequest((req) => {
+      set({ incomingStreamRequest: req, streamPlayerError: null });
+    });
+    const unsubStreamEvent = activeBridge.onStreamEvent((event: StreamEvent) => {
+      set((state) => {
+        if (event.type === 'outgoing-updated' && event.session) {
+          const isTerminal =
+            event.session.status === 'declined' ||
+            event.session.status === 'expired' ||
+            event.session.status === 'stopped' ||
+            event.session.status === 'error';
+          return {
+            activeStream: event.session,
+            toastMessage: isTerminal
+              ? (event.message ?? `Stream ${event.session.status}`)
+              : event.session.status === 'active'
+                ? `Streaming to ${event.session.peerName}`
+                : state.toastMessage,
+          };
+        }
+        if (event.type === 'outgoing-stopped') {
+          const matches = state.activeStream?.streamId === event.streamId;
+          return {
+            activeStream:
+              matches && state.activeStream
+                ? { ...state.activeStream, status: 'stopped', errorMessage: event.message }
+                : state.activeStream,
+            toastMessage: event.message ?? 'Stream stopped',
+          };
+        }
+        if (event.type === 'incoming-stopped' || event.type === 'incoming-expired') {
+          const clearingModal = state.incomingStreamRequest?.streamId === event.streamId;
+          const matchesActive = state.activeStream?.streamId === event.streamId;
+          return {
+            incomingStreamRequest: clearingModal ? null : state.incomingStreamRequest,
+            activeStream:
+              matchesActive && state.activeStream
+                ? {
+                    ...state.activeStream,
+                    status: event.type === 'incoming-expired' ? 'expired' : 'stopped',
+                    errorMessage: event.message,
+                  }
+                : state.activeStream,
+            toastMessage: event.message ?? (event.type === 'incoming-expired' ? 'Stream request expired' : 'Stream stopped'),
+          };
+        }
+        if (event.type === 'open-player-error') {
+          return {
+            streamPlayerError: event.message ?? 'No media player could open this stream. Try installing VLC.',
+            activeStream:
+              state.activeStream?.streamId === event.streamId
+                ? { ...state.activeStream, status: 'error', errorMessage: event.message }
+                : state.activeStream,
+            toastMessage: event.message ?? 'No media player could open this stream. Try installing VLC.',
+          };
+        }
+        return {};
+      });
     });
 
     try {
@@ -268,6 +347,8 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       unsubStatus();
       unsubDiscoveryStatus();
       unsubSaveNotice();
+      unsubIncomingStream();
+      unsubStreamEvent();
     };
   },
 
@@ -640,6 +721,144 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     }
     set({ incomingRequest: null, toastMessage: 'Incoming transfer declined' });
   },
+
+  pickMediaFile: async () => {
+    if (!isElectronRuntime()) {
+      set({ toastMessage: 'Open the LocalDrop desktop app (Electron) to choose a media file.' });
+      return;
+    }
+    try {
+      const picked = await getBridge().pickMediaFile();
+      if (!picked) return;
+      set({ selectedMediaFile: picked, streamPlayerError: null });
+    } catch (err) {
+      set({
+        toastMessage: err instanceof Error ? err.message : 'Unable to pick media file.',
+      });
+    }
+  },
+
+  clearMediaFile: () => set({ selectedMediaFile: null }),
+
+  startStreamToDevice: async (deviceId) => {
+    if (!isElectronRuntime()) {
+      set({ toastMessage: 'Open the LocalDrop desktop app (Electron) to stream media.' });
+      return;
+    }
+    const { selectedMediaFile, devices, activeStream } = get();
+    const peer = devices.find((d) => d.id === deviceId);
+    if (!selectedMediaFile || !peer) return;
+
+    // Stop any existing hosted stream cleanly before starting a new one
+    if (activeStream && (activeStream.status === 'waiting' || activeStream.status === 'active')) {
+      try {
+        await getBridge().stopStream(activeStream.streamId);
+      } catch {
+        // Proceed with starting new stream
+      }
+    }
+
+    set({
+      activeTab: 'stream',
+      streamPlayerError: null,
+      toastMessage: `Waiting for ${peer.name} to accept stream…`,
+    });
+
+    try {
+      const session = await getBridge().startStream({
+        ip: peer.ip,
+        port: peer.port,
+        peerId: peer.id,
+        peerName: peer.name,
+        peerType: peer.type,
+        filePath: selectedMediaFile.localPath,
+      });
+      set({ activeStream: session });
+    } catch (err) {
+      set({
+        toastMessage: err instanceof Error ? err.message : `Unable to start stream to ${peer.name}.`,
+      });
+    }
+  },
+
+  stopActiveStream: async () => {
+    const active = get().activeStream;
+    if (!active || !isElectronRuntime()) {
+      set({ activeStream: null });
+      return;
+    }
+    try {
+      await getBridge().stopStream(active.streamId);
+    } catch {
+      // Ignore stop error if already closed
+    }
+    set({
+      activeStream: { ...active, status: 'stopped' },
+      toastMessage: 'Stream stopped',
+    });
+  },
+
+  acceptIncomingStream: async () => {
+    const req = get().incomingStreamRequest;
+    if (!req || !isElectronRuntime()) return;
+
+    const session: ActiveStreamSession = {
+      streamId: req.streamId,
+      direction: 'receiving',
+      peerId: req.senderId,
+      peerName: req.senderName,
+      peerType: req.senderType,
+      peerIp: req.senderIp,
+      peerPort: 0,
+      fileName: req.fileName,
+      size: req.size,
+      mime: req.mime,
+      url: req.url,
+      status: 'active',
+      startedAtIso: new Date().toISOString(),
+    };
+
+    set({
+      incomingStreamRequest: null,
+      activeStream: session,
+      activeTab: 'stream',
+      streamPlayerError: null,
+    });
+
+    try {
+      const res = await getBridge().respondIncomingStream(req.streamId, true);
+      if (!res.opened && res.error) {
+        set({
+          streamPlayerError: res.error,
+          activeStream: { ...session, status: 'error', errorMessage: res.error },
+          toastMessage: res.error,
+        });
+      } else {
+        set({ toastMessage: `Opened ${req.fileName} in your default media player` });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to open stream in media player.';
+      set({
+        streamPlayerError: msg,
+        activeStream: { ...session, status: 'error', errorMessage: msg },
+        toastMessage: msg,
+      });
+    }
+  },
+
+  declineIncomingStream: async () => {
+    const req = get().incomingStreamRequest;
+    if (req && isElectronRuntime()) {
+      try {
+        await getBridge().respondIncomingStream(req.streamId, false);
+      } catch {
+        // Ignore if request already expired
+      }
+    }
+    set({ incomingStreamRequest: null, toastMessage: 'Incoming stream declined' });
+  },
+
+  clearStreamError: () => set({ streamPlayerError: null }),
 
   setDraggingFiles: (dragging) => set({ isDraggingFiles: dragging }),
 

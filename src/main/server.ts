@@ -16,20 +16,26 @@ import {
   REQUEST_TIMEOUT_MS,
   SafeIdSchema,
   STREAM_BUFFER_BYTES,
+  STREAM_REQUEST_TIMEOUT_MS,
+  StreamRequestSchema,
+  StreamStopSchema,
   TransferRequestSchema,
   fromWireDeviceType,
   toWireDeviceType,
+  type ActiveStreamSession,
   type AppSettings,
   type DiscoveryPacket,
   type DuplicateFilePlan,
   type DuplicatePolicy,
   type FileMeta,
   type IncomingRequest,
+  type IncomingStreamRequest,
   type PeerDevice,
+  type StreamEvent,
   type TransferAcceptResponse,
   type TransferProgressEvent,
 } from '../shared/protocol';
-import { inferCategory, inferMimeFromName } from '../shared/format';
+import { inferCategory, inferMimeFromName, sanitizeFileName } from '../shared/format';
 import {
   checkResumeOffset,
   computeFileSha256,
@@ -102,6 +108,33 @@ interface PendingDecision {
   timer: NodeJS.Timeout;
 }
 
+interface StreamDecisionOutcome {
+  accepted: boolean;
+  reason?: 'declined' | 'expired' | 'stopped';
+}
+
+interface PendingStreamDecision {
+  request: IncomingStreamRequest;
+  resolve: (outcome: StreamDecisionOutcome) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface HostedStream {
+  streamId: string;
+  keyHash: Buffer;
+  filePath: string;
+  safeFileName: string;
+  size: number;
+  mime: string;
+  peerId: string;
+  peerName: string;
+  peerType: PeerDevice['type'];
+  peerIp: string;
+  peerPort: number;
+  active: boolean;
+  activeReadStreams: Set<fs.ReadStream>;
+}
+
 export interface LocalDropServerOptions {
   getIdentity: () => {
     id: string;
@@ -113,8 +146,13 @@ export interface LocalDropServerOptions {
   getSettings: () => AppSettings;
   onIncomingRequest: (req: IncomingRequest) => void;
   onTransferEvent: (event: TransferProgressEvent) => void;
+  onIncomingStreamRequest?: (req: IncomingStreamRequest) => void;
+  onStreamAccepted?: (req: IncomingStreamRequest) => void;
+  onStreamEvent?: (event: StreamEvent) => void;
   onPeerHello?: (peer: PeerDevice) => void;
   onStatusChange?: (status: { listening: boolean; port: number; error?: string }) => void;
+  /** Override 30s stream request expiry for automated tests */
+  streamRequestTimeoutMs?: number;
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
@@ -178,12 +216,69 @@ function parseContentRangeStart(header?: string): number | null {
   return Number.isSafeInteger(start) && start >= 0 ? start : null;
 }
 
+function parseByteRange(
+  header: string | undefined,
+  totalSize: number
+): { start: number; end: number } | 'unsatisfiable' | null {
+  if (!header) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match) return 'unsatisfiable';
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return 'unsatisfiable';
+  if (totalSize <= 0) return 'unsatisfiable';
+
+  if (startStr && endStr) {
+    const start = Number(startStr);
+    const rawEnd = Number(endStr);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(rawEnd) || start < 0 || start > rawEnd || start >= totalSize) {
+      return 'unsatisfiable';
+    }
+    return { start, end: Math.min(rawEnd, totalSize - 1) };
+  }
+
+  if (startStr) {
+    const start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+      return 'unsatisfiable';
+    }
+    return { start, end: totalSize - 1 };
+  }
+
+  const suffix = Number(endStr);
+  if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+    return 'unsatisfiable';
+  }
+  return { start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
+}
+
+function isValidStreamUrl(rawUrl: string, expectedStreamId: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname;
+  const isIpv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host);
+  if (!isIpv4 && host !== 'localhost') return false;
+  const pathMatch = /^\/stream\/([a-zA-Z0-9_-]+)\/([^/]+)$/.exec(parsed.pathname);
+  if (!pathMatch || pathMatch[1] !== expectedStreamId) return false;
+  const key = parsed.searchParams.get('key');
+  return Boolean(key && key.length >= 8 && key.length <= 256);
+}
+
+const STREAM_READ_HIGH_WATER_MARK = 256 * 1024;
+
 export class LocalDropServer {
   private server: http.Server | null = null;
   private listeningPort = 0;
   private readonly sessions = new Map<string, ActiveReceiveSession>();
   private readonly sessionsByToken = new Map<string, ActiveReceiveSession>();
   private readonly pending = new Map<string, PendingDecision>();
+  private readonly pendingStreams = new Map<string, PendingStreamDecision>();
+  private readonly hostedStreams = new Map<string, HostedStream>();
+  private readonly activeReceivedStreams = new Map<string, { streamId: string; peerIp: string; peerPort: number }>();
   /** Tracks ONLY .part staging file paths for incomplete sessions */
   private readonly incompleteParts = new Map<string, { downloadDir: string; partPaths: string[] }>();
 
@@ -234,6 +329,17 @@ export class LocalDropServer {
     }
     this.pending.clear();
 
+    for (const [, pending] of this.pendingStreams) {
+      clearTimeout(pending.timer);
+      pending.resolve({ accepted: false, reason: 'stopped' });
+    }
+    this.pendingStreams.clear();
+
+    for (const [streamId] of Array.from(this.hostedStreams.entries())) {
+      this.stopHostedStream(streamId);
+    }
+    this.activeReceivedStreams.clear();
+
     for (const [, session] of this.sessions) {
       this.abortSessionStreams(session);
     }
@@ -249,6 +355,100 @@ export class LocalDropServer {
       serverToClose.close(() => resolve());
     });
     this.options.onStatusChange?.({ listening: false, port: 0 });
+  }
+
+  /**
+   * Registers a single local media file to serve at:
+   * GET /stream/<streamId>/<fileName>?key=<random key>
+   * Strictly serves ONLY this exact file, ONLY with the matching random key.
+   */
+  async registerHostedStream(params: {
+    filePath: string;
+    hostForUrl: string;
+    peerId: string;
+    peerName: string;
+    peerType: PeerDevice['type'];
+    peerIp: string;
+    peerPort: number;
+  }): Promise<{ session: ActiveStreamSession; key: string }> {
+    const resolvedPath = path.resolve(params.filePath);
+    const stat = await fs.promises.stat(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error('Selected path is not a readable media file.');
+    }
+
+    const safeFileName = sanitizeFileName(path.basename(resolvedPath));
+    const mime = inferMimeFromName(safeFileName);
+    const streamId = `st-${crypto.randomBytes(8).toString('hex')}`;
+    const key = crypto.randomBytes(24).toString('base64url');
+    const port = this.listeningPort || this.options.getIdentity().port;
+    const url = `http://${params.hostForUrl}:${port}/stream/${streamId}/${encodeURIComponent(safeFileName)}?key=${encodeURIComponent(key)}`;
+
+    this.hostedStreams.set(streamId, {
+      streamId,
+      keyHash: hashToken(key),
+      filePath: resolvedPath,
+      safeFileName,
+      size: stat.size,
+      mime,
+      peerId: params.peerId,
+      peerName: params.peerName,
+      peerType: params.peerType,
+      peerIp: params.peerIp,
+      peerPort: params.peerPort,
+      active: true,
+      activeReadStreams: new Set(),
+    });
+
+    const session: ActiveStreamSession = {
+      streamId,
+      direction: 'sending',
+      peerId: params.peerId,
+      peerName: params.peerName,
+      peerType: params.peerType,
+      peerIp: params.peerIp,
+      peerPort: params.peerPort,
+      fileName: safeFileName,
+      size: stat.size,
+      mime,
+      url,
+      status: 'waiting',
+      startedAtIso: new Date().toISOString(),
+    };
+
+    return { session, key };
+  }
+
+  /**
+   * Disables a hosted stream URL immediately and tears down any open HTTP reads.
+   */
+  stopHostedStream(streamId: string): { stopped: boolean; peerIp?: string; peerPort?: number } {
+    const hosted = this.hostedStreams.get(streamId);
+    if (!hosted) return { stopped: false };
+    hosted.active = false;
+    this.hostedStreams.delete(streamId);
+    for (const rs of hosted.activeReadStreams) {
+      rs.destroy();
+    }
+    hosted.activeReadStreams.clear();
+    return { stopped: true, peerIp: hosted.peerIp, peerPort: hosted.peerPort };
+  }
+
+  getActiveReceivedStream(streamId: string): { streamId: string; peerIp: string; peerPort: number } | null {
+    return this.activeReceivedStreams.get(streamId) ?? null;
+  }
+
+  removeActiveReceivedStream(streamId: string): void {
+    this.activeReceivedStreams.delete(streamId);
+  }
+
+  resolveIncomingStreamDecision(streamId: string, accepted: boolean): boolean {
+    const pending = this.pendingStreams.get(streamId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingStreams.delete(streamId);
+    pending.resolve({ accepted, reason: accepted ? undefined : 'declined' });
+    return true;
   }
 
   getPort(): number {
@@ -455,7 +655,300 @@ export class LocalDropServer {
       return;
     }
 
+    // GET|HEAD /stream/<streamId>/<fileName>?key=<key> -> direct disk streaming with Range (206)
+    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stream/')) {
+      await this.handleMediaStream(req, res, pathname, searchParams, method === 'HEAD');
+      return;
+    }
+
+    // POST /stream-request -> incoming media stream offer { id, name, streamId, fileName, size, mime, url }
+    if (method === 'POST' && pathname === '/stream-request') {
+      await this.handleStreamRequest(req, res);
+      return;
+    }
+
+    // POST /stream-stop -> stop notification { streamId }
+    if (method === 'POST' && pathname === '/stream-stop') {
+      await this.handleStreamStop(req, res);
+      return;
+    }
+
     sendJson(res, 404, { error: 'Not found.' });
+  }
+
+  private async handleMediaStream(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    searchParams: URLSearchParams,
+    headOnly: boolean
+  ): Promise<void> {
+    const match = /^\/stream\/([a-zA-Z0-9_-]+)\/([^/]+)$/.exec(pathname);
+    if (!match) {
+      sendJson(res, 404, { error: 'Stream not found.' });
+      return;
+    }
+
+    const streamId = match[1];
+    let requestedFileName: string;
+    try {
+      requestedFileName = decodeURIComponent(match[2]);
+    } catch {
+      sendJson(res, 400, { error: 'Malformed file name.' });
+      return;
+    }
+
+    const hosted = this.hostedStreams.get(streamId);
+    if (!hosted || !hosted.active) {
+      sendJson(res, 404, { error: 'Stream is no longer active.' });
+      return;
+    }
+
+    const providedKey = searchParams.get('key') ?? '';
+    if (!tokenHashesEqual(providedKey, hosted.keyHash)) {
+      sendJson(res, 403, { error: 'Invalid or missing stream key.' });
+      return;
+    }
+
+    // Strictly serve ONLY the exact registered file name
+    if (requestedFileName !== hosted.safeFileName) {
+      sendJson(res, 404, { error: 'Requested file does not match active stream.' });
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(hosted.filePath);
+      if (!stat.isFile()) {
+        sendJson(res, 404, { error: 'Stream file is unavailable.' });
+        return;
+      }
+    } catch {
+      sendJson(res, 404, { error: 'Stream file is unavailable.' });
+      return;
+    }
+
+    const totalSize = stat.size;
+    const rangeResult = parseByteRange(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      totalSize
+    );
+
+    const asciiFallback = hosted.safeFileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
+    const commonHeaders: http.OutgoingHttpHeaders = {
+      'Content-Type': hosted.mime || 'application/octet-stream',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `inline; filename="${asciiFallback}"`,
+    };
+
+    if (rangeResult === 'unsatisfiable') {
+      res.writeHead(416, {
+        ...commonHeaders,
+        'Content-Range': `bytes */${totalSize}`,
+        'Content-Length': 0,
+      });
+      res.end();
+      return;
+    }
+
+    const isPartial = rangeResult !== null;
+    const start = isPartial ? rangeResult.start : 0;
+    const end = isPartial ? rangeResult.end : Math.max(0, totalSize - 1);
+    const contentLength = totalSize === 0 ? 0 : end - start + 1;
+
+    const responseHeaders: http.OutgoingHttpHeaders = {
+      ...commonHeaders,
+      'Content-Length': contentLength,
+    };
+    if (isPartial) {
+      responseHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+    }
+
+    res.writeHead(isPartial ? 206 : 200, responseHeaders);
+
+    if (headOnly || totalSize === 0 || contentLength === 0) {
+      res.end();
+      return;
+    }
+
+    const readStream = fs.createReadStream(hosted.filePath, {
+      start,
+      end,
+      highWaterMark: STREAM_READ_HIGH_WATER_MARK,
+    });
+    hosted.activeReadStreams.add(readStream);
+
+    const cleanup = () => {
+      hosted.activeReadStreams.delete(readStream);
+      if (!readStream.destroyed) readStream.destroy();
+    };
+
+    res.once('close', cleanup);
+    readStream.once('error', () => {
+      cleanup();
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'Unable to read stream file.' });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
+    readStream.once('end', () => {
+      hosted.activeReadStreams.delete(readStream);
+    });
+
+    readStream.pipe(res);
+  }
+
+  private async handleStreamRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<void> {
+    let rawBody: unknown;
+    try {
+      rawBody = await readJsonBody(req, 64 * 1024);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid stream request body.' });
+      return;
+    }
+
+    const parsed = StreamRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: 'Stream request validation failed.',
+        details: parsed.error.issues[0]?.message,
+      });
+      return;
+    }
+
+    const payload = parsed.data;
+    if (!isValidStreamUrl(payload.url, payload.streamId)) {
+      sendJson(res, 400, { error: 'Stream URL is not a valid localdrop HTTP stream.' });
+      return;
+    }
+
+    const senderIp = formatPeerIp(req.socket.remoteAddress);
+    const parsedUrl = new URL(payload.url);
+    const senderPort = Number(parsedUrl.port) || 45455;
+    const timeoutMs = this.options.streamRequestTimeoutMs ?? STREAM_REQUEST_TIMEOUT_MS;
+    const now = Date.now();
+    const safeName = sanitizeFileName(payload.fileName);
+
+    const incoming: IncomingStreamRequest = {
+      streamId: payload.streamId,
+      senderId: payload.id,
+      senderName: payload.name,
+      senderType: 'phone',
+      senderIp,
+      fileName: safeName,
+      size: payload.size,
+      mime: payload.mime,
+      url: payload.url,
+      requestedAtIso: new Date(now).toISOString(),
+      expiresAtMs: now + timeoutMs,
+    };
+
+    const outcome = await new Promise<StreamDecisionOutcome>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingStreams.delete(payload.streamId);
+        this.options.onStreamEvent?.({
+          type: 'incoming-expired',
+          streamId: payload.streamId,
+          message: `Stream request from ${payload.name} expired.`,
+        });
+        resolve({ accepted: false, reason: 'expired' });
+      }, timeoutMs);
+
+      req.once('close', () => {
+        if (!res.writableEnded && this.pendingStreams.has(payload.streamId)) {
+          clearTimeout(timer);
+          this.pendingStreams.delete(payload.streamId);
+          this.options.onStreamEvent?.({
+            type: 'incoming-stopped',
+            streamId: payload.streamId,
+            message: `${payload.name} cancelled the stream request.`,
+          });
+          resolve({ accepted: false, reason: 'stopped' });
+        }
+      });
+
+      this.pendingStreams.set(payload.streamId, { request: incoming, resolve, timer });
+      this.options.onIncomingStreamRequest?.(incoming);
+    });
+
+    if (!outcome.accepted) {
+      const statusCode =
+        outcome.reason === 'expired' ? 408 : outcome.reason === 'stopped' ? 409 : 403;
+      const reasonText =
+        outcome.reason === 'expired'
+          ? 'Stream request expired.'
+          : outcome.reason === 'stopped'
+            ? 'Stream stopped by sender.'
+            : 'Stream declined by recipient.';
+      sendJson(res, statusCode, { accepted: false, reason: reasonText });
+      return;
+    }
+
+    this.activeReceivedStreams.set(payload.streamId, {
+      streamId: payload.streamId,
+      peerIp: senderIp,
+      peerPort: senderPort,
+    });
+    sendJson(res, 200, { accepted: true, streamId: payload.streamId });
+    this.options.onStreamAccepted?.(incoming);
+  }
+
+  private async handleStreamStop(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<void> {
+    let rawBody: unknown;
+    try {
+      rawBody = await readJsonBody(req, 16 * 1024);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid stream-stop payload.' });
+      return;
+    }
+
+    const parsed = StreamStopSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      sendJson(res, 400, { error: 'Invalid streamId.' });
+      return;
+    }
+
+    const { streamId } = parsed.data;
+    const pending = this.pendingStreams.get(streamId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingStreams.delete(streamId);
+      pending.resolve({ accepted: false, reason: 'stopped' });
+      this.options.onStreamEvent?.({
+        type: 'incoming-stopped',
+        streamId,
+        message: 'Sender stopped the stream.',
+      });
+    }
+
+    if (this.activeReceivedStreams.has(streamId)) {
+      this.activeReceivedStreams.delete(streamId);
+      this.options.onStreamEvent?.({
+        type: 'incoming-stopped',
+        streamId,
+        message: 'Stream ended by sender.',
+      });
+    }
+
+    const hostedResult = this.stopHostedStream(streamId);
+    if (hostedResult.stopped) {
+      this.options.onStreamEvent?.({
+        type: 'outgoing-stopped',
+        streamId,
+        message: 'Stream stopped by the other device.',
+      });
+    }
+
+    sendJson(res, 200, { ok: true, streamId });
   }
 
   private async handleHello(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

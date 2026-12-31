@@ -79,12 +79,42 @@ export function inferMimeFromName(fileName: string): string {
   switch (ext) {
     case 'mp4':
       return 'video/mp4';
+    case 'm4v':
+      return 'video/x-m4v';
     case 'mov':
       return 'video/quicktime';
     case 'mkv':
       return 'video/x-matroska';
     case 'webm':
       return 'video/webm';
+    case 'avi':
+      return 'video/x-msvideo';
+    case 'wmv':
+      return 'video/x-ms-wmv';
+    case 'flv':
+      return 'video/x-flv';
+    case 'ts':
+    case 'm2ts':
+      return 'video/mp2t';
+    case '3gp':
+      return 'video/3gpp';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'wav':
+      return 'audio/wav';
+    case 'flac':
+      return 'audio/flac';
+    case 'aac':
+      return 'audio/aac';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'ogg':
+    case 'oga':
+      return 'audio/ogg';
+    case 'opus':
+      return 'audio/opus';
+    case 'wma':
+      return 'audio/x-ms-wma';
     case 'jpg':
     case 'jpeg':
       return 'image/jpeg';
