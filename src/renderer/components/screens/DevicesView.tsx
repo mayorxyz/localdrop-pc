@@ -134,9 +134,9 @@ export function DevicesView() {
 
           {devices.length === 0 ? (
             <div className="rounded-[24px] bg-surface p-10 text-center">
-              <h2 className="text-[18px] font-medium text-ink">No devices added yet</h2>
+              <h2 className="text-[18px] font-medium text-ink">No nearby devices found</h2>
               <p className="mt-1.5 text-[14px] text-muted-text">
-                Enter another computer’s IP address on the right to probe port {settings.port} and send files directly.
+                Make sure the other device is on the same Wi-Fi or hotspot and has LocalDrop open, or add a device by IP address on the right.
               </p>
             </div>
           ) : (
@@ -224,7 +224,7 @@ export function DevicesView() {
           <section className="rounded-[24px] bg-surface p-6">
             <h2 className="text-[16px] font-medium text-ink">Add by IP address</h2>
             <p className="mt-1 text-[13px] text-muted-text">
-              Calls GET /info on the target PC to verify it is running LocalDrop.
+              Calls GET /info on the target device to verify it is running LocalDrop.
             </p>
 
             <form

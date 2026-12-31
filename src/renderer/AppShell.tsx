@@ -7,7 +7,6 @@ import { IncomingRequestModal } from './components/IncomingRequestModal';
 import { TopBar } from './components/TopBar';
 import { DevicesView } from './components/screens/DevicesView';
 import { SettingsView } from './components/screens/SettingsView';
-import { StreamView } from './components/screens/StreamView';
 import { TransfersView } from './components/screens/TransfersView';
 
 export function AppShell() {
@@ -15,7 +14,6 @@ export function AppShell() {
   const toastMessage = useLocalDropStore((s) => s.toastMessage);
   const clearToast = useLocalDropStore((s) => s.clearToast);
   const initializeRuntime = useLocalDropStore((s) => s.initializeRuntime);
-  const tickActiveTransfer = useLocalDropStore((s) => s.tickActiveTransfer);
   const setDraggingFiles = useLocalDropStore((s) => s.setDraggingFiles);
   const stageDroppedFiles = useLocalDropStore((s) => s.stageDroppedFiles);
   const clearPendingDrop = useLocalDropStore((s) => s.clearPendingDrop);
@@ -25,7 +23,7 @@ export function AppShell() {
 
   const dragCounter = useRef(0);
 
-  // Wire real Electron IPC events (or mock bridge in browser preview)
+  // Wire real Electron IPC events
   useEffect(() => {
     let cleanup: (() => void) | undefined;
     void initializeRuntime().then((fn) => {
@@ -33,14 +31,6 @@ export function AppShell() {
     });
     return () => cleanup?.();
   }, [initializeRuntime]);
-
-  // Subtle live tick (only active in web preview mock mode)
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      tickActiveTransfer();
-    }, 1500);
-    return () => window.clearInterval(id);
-  }, [tickActiveTransfer]);
 
   // Auto-dismiss quiet status toast pill
   useEffect(() => {
@@ -125,7 +115,6 @@ export function AppShell() {
       <main className="flex-1">
         {activeTab === 'transfers' && <TransfersView />}
         {activeTab === 'devices' && <DevicesView />}
-        {activeTab === 'stream' && <StreamView />}
         {activeTab === 'settings' && <SettingsView />}
       </main>
 

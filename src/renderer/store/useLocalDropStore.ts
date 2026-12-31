@@ -25,7 +25,7 @@ import {
 } from '../../shared/protocol';
 import { getBridge } from '../bridge/runtime';
 
-export type NavTab = 'transfers' | 'devices' | 'stream' | 'settings';
+export type NavTab = 'transfers' | 'devices' | 'settings';
 export type FilterKey =
   | 'all'
   | 'sending'
@@ -34,8 +34,6 @@ export type FilterKey =
   | 'images'
   | 'documents'
   | 'other';
-
-export type DemoScene = 'default' | 'empty' | 'searching' | 'paused' | 'failed' | 'completed';
 
 interface PendingDrop {
   folderName?: string;
@@ -46,7 +44,6 @@ interface PendingDrop {
 
 interface LocalDropState {
   initialized: boolean;
-  isMockMode: boolean;
   serverStatus: { listening: boolean; port: number; error?: string };
   localDevice: LocalDeviceIdentity;
 
@@ -62,7 +59,6 @@ interface LocalDropState {
   incomingRequest: IncomingRequest | null;
   isDraggingFiles: boolean;
   pendingDrop: PendingDrop | null;
-  demoScene: DemoScene;
   toastMessage: string | null;
 
   initializeRuntime: () => Promise<() => void>;
@@ -75,22 +71,18 @@ interface LocalDropState {
   updateSettings: (next: AppSettings) => Promise<void>;
 
   // Current-session transfer actions
-  pauseActiveTransfer: () => void;
-  resumeActiveTransfer: () => void;
   cancelActiveTransfer: () => Promise<void>;
   cancelTransferEntry: (sessionId: string) => Promise<void>;
   retryActiveTransfer: () => void;
   retryTransferEntry: (entryId: string) => Promise<void>;
   removeIncompleteEntry: (entryId: string) => Promise<void>;
   clearCompleted: () => void;
-  tickActiveTransfer: () => void;
 
   // Discovery & manual IP
   addManualDevice: (ip: string, port: number) => Promise<void>;
   refreshDiscovery: () => Promise<void>;
 
   // Incoming request
-  triggerSampleIncomingRequest: () => void;
   acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
   declineIncomingRequest: () => Promise<void>;
 
@@ -102,8 +94,6 @@ interface LocalDropState {
   clearPendingDrop: () => void;
   sendPendingDropToDevice: (deviceId: string) => Promise<void>;
 
-  // Preview scenes (delegates solely to mockBridge in web preview mode)
-  applyDemoScene: (scene: DemoScene) => void;
   clearToast: () => void;
 }
 
@@ -113,10 +103,8 @@ const emptySettings: AppSettings = {
   downloadDir: '',
   port: DEFAULT_PORT,
   maxConcurrentFiles: MAX_CONCURRENT_FILES,
-  autoAcceptFromKnown: false,
   preserveFolders: true,
   verifySha256: true,
-  minimizeToTray: true,
 };
 
 const emptyLocalDevice: LocalDeviceIdentity = {
@@ -132,7 +120,6 @@ const emptyLocalDevice: LocalDeviceIdentity = {
 
 export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   initialized: false,
-  isMockMode: false,
   serverStatus: { listening: false, port: DEFAULT_PORT },
   localDevice: emptyLocalDevice,
 
@@ -147,7 +134,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   incomingRequest: null,
   isDraggingFiles: false,
   pendingDrop: null,
-  demoScene: 'default',
   toastMessage: null,
 
   initializeRuntime: async () => {
@@ -169,14 +155,13 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       const boot = await activeBridge.bootstrap();
       set({
         initialized: true,
-        isMockMode: boot.isMock,
         localDevice: boot.localDevice,
         settings: boot.settings,
         serverStatus: boot.serverStatus,
         // Current session starts empty on every launch
         transfers: [],
       });
-      if (!boot.isMock && boot.serverStatus.error) {
+      if (boot.serverStatus.error) {
         set({
           toastMessage: `Server error on port ${boot.serverStatus.port}: ${boot.serverStatus.error}`,
         });
@@ -342,16 +327,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     }));
   },
 
-  pauseActiveTransfer: () =>
-    set({
-      toastMessage: 'Pause and resume arrive in Stage 5. Use cancel to stop now.',
-    }),
-
-  resumeActiveTransfer: () =>
-    set({
-      toastMessage: 'Pause and resume arrive in Stage 5.',
-    }),
-
   cancelActiveTransfer: async () => {
     const current = get().activeTransfer;
     if (!current) return;
@@ -457,10 +432,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       };
     }),
 
-  tickActiveTransfer: () => {
-    // Progress updates come strictly from real bridge transfer events.
-  },
-
   addManualDevice: async (ip, port) => {
     set({ isSearchingDevices: true });
     try {
@@ -499,10 +470,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         set({ isSearchingDevices: false });
       }, 900);
     }
-  },
-
-  triggerSampleIncomingRequest: () => {
-    getBridge().previewTriggerIncoming?.();
   },
 
   acceptIncomingRequest: async (decisions) => {
@@ -604,15 +571,14 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       toastMessage: `Waiting for ${peer.name} to accept…`,
     });
 
-    if (!state.isMockMode && localPaths.length === 0) {
+    if (localPaths.length === 0) {
       set({
         toastMessage: 'Could not read local file path. Please use Send files or Send folder.',
       });
       return;
     }
 
-    const filePathsToSend =
-      localPaths.length > 0 ? localPaths : sanitizedFiles.map((f) => f.name);
+    const filePathsToSend = localPaths;
 
     try {
       const { sessionId } = await getBridge().sendFiles({
@@ -643,18 +609,6 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         toastMessage: err instanceof Error ? err.message : `Failed to send to ${peer.name}`,
       });
     }
-  },
-
-  applyDemoScene: (scene) => {
-    const apply = getBridge().previewApplyScene;
-    if (!apply) return;
-    const next = apply(scene);
-    set({
-      demoScene: scene,
-      transfers: next.transfers,
-      activeTransfer: next.activeTransfer,
-      isSearchingDevices: next.searching,
-    });
   },
 
   clearToast: () => set({ toastMessage: null }),

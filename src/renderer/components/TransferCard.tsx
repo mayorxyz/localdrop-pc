@@ -1,8 +1,6 @@
 import {
   AlertCircle,
   Check,
-  Pause,
-  Play,
   RotateCcw,
   X,
 } from 'lucide-react';
@@ -34,8 +32,6 @@ function SpeedTooltip({ active, payload, label }: SpeedTooltipProps) {
 
 export function TransferCard() {
   const active = useLocalDropStore((s) => s.activeTransfer);
-  const pause = useLocalDropStore((s) => s.pauseActiveTransfer);
-  const resume = useLocalDropStore((s) => s.resumeActiveTransfer);
   const cancel = useLocalDropStore((s) => s.cancelActiveTransfer);
   const retry = useLocalDropStore((s) => s.retryActiveTransfer);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
@@ -70,7 +66,6 @@ export function TransferCard() {
       : 0;
   const currentFile = active.files[active.currentFileIndex] ?? active.files[0];
   const isSending = active.status === 'sending';
-  const isPaused = active.status === 'paused';
   const isFailed = active.status === 'failed';
   const isCompleted = active.status === 'completed';
 
@@ -104,28 +99,6 @@ export function TransferCard() {
 
         {/* Status controls */}
         <div className="flex shrink-0 items-center gap-1.5">
-          {isSending && (
-            <button
-              type="button"
-              onClick={pause}
-              aria-label="Pause transfer"
-              title="Pause"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-ink transition-colors duration-150 hover:bg-ink hover:text-white"
-            >
-              <Pause className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          )}
-          {isPaused && (
-            <button
-              type="button"
-              onClick={resume}
-              aria-label="Resume transfer"
-              title="Resume"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-ink text-white transition-opacity duration-150 hover:opacity-85"
-            >
-              <Play className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          )}
           {isFailed && (
             <button
               type="button"
@@ -164,12 +137,6 @@ export function TransferCard() {
 
         <div className="text-right text-[13px] text-muted-text">
           {isSending && <span>{formatEta(active.etaSeconds)}</span>}
-          {isPaused && (
-            <span className="inline-flex items-center gap-1 font-medium text-ink">
-              <Pause className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-              Paused
-            </span>
-          )}
           {isFailed && (
             <span className="inline-flex items-center gap-1 font-medium text-error">
               <AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />

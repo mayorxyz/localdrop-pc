@@ -1,30 +1,15 @@
 import { useMemo } from 'react';
-import {
-  type DemoScene,
-  useLocalDropStore,
-} from '../../store/useLocalDropStore';
+import { useLocalDropStore } from '../../store/useLocalDropStore';
 import { DeviceCard } from '../DeviceCard';
 import { FilterPills } from '../FilterPills';
 import { StatsRow } from '../StatsRow';
 import { Timeline } from '../Timeline';
 import { TransferCard } from '../TransferCard';
 
-const PREVIEW_SCENES: Array<{ id: DemoScene; label: string }> = [
-  { id: 'default', label: 'Sending' },
-  { id: 'paused', label: 'Paused' },
-  { id: 'failed', label: 'Failed' },
-  { id: 'completed', label: 'Completed' },
-  { id: 'searching', label: 'Searching' },
-  { id: 'empty', label: 'Empty' },
-];
-
 export function TransfersView() {
   const transfers = useLocalDropStore((s) => s.transfers);
   const activeFilter = useLocalDropStore((s) => s.activeFilter);
   const sortOrder = useLocalDropStore((s) => s.sortOrder);
-  const demoScene = useLocalDropStore((s) => s.demoScene);
-  const isMockMode = useLocalDropStore((s) => s.isMockMode);
-  const applyDemoScene = useLocalDropStore((s) => s.applyDemoScene);
   const clearCompleted = useLocalDropStore((s) => s.clearCompleted);
 
   const hasClearable = transfers.some(
@@ -72,33 +57,6 @@ export function TransfersView() {
         </div>
       </div>
 
-      {/* Quiet preview switcher (web preview mode only) */}
-      {isMockMode && (
-        <footer
-          aria-label="Preview states"
-          className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/20 pt-4 text-[12px] text-muted-text"
-        >
-          <span>Preview transfer states</span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {PREVIEW_SCENES.map((scene) => {
-              const active = demoScene === scene.id;
-              return (
-                <button
-                  key={scene.id}
-                  type="button"
-                  onClick={() => applyDemoScene(scene.id)}
-                  aria-pressed={active}
-                  className={`h-7 rounded-full px-3 text-[12px] transition-colors duration-150 ${
-                    active ? 'bg-ink text-white' : 'bg-surface text-ink hover:bg-white'
-                  }`}
-                >
-                  {scene.label}
-                </button>
-              );
-            })}
-          </div>
-        </footer>
-      )}
     </div>
   );
 }

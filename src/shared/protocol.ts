@@ -5,7 +5,7 @@ import { z } from 'zod';
  * Pure TypeScript + Zod. Zero Electron or DOM imports so Windows, macOS, Linux,
  * and Android clients share the exact same wire contract.
  *
- * Protocol note (Stage 4 folder update):
+ * Protocol note (folder transfer support):
  * - Optional `folderName` added to `TransferRequest` so a folder transfer is
  *   grouped cleanly as a single row on both sender and receiver while keeping
  *   existing single-file requests 100% backwards-compatible.
@@ -189,10 +189,8 @@ export const SettingsSchema = z.object({
   downloadDir: z.string().trim().min(1, 'Download folder is required.').max(260),
   port: z.number().int().min(1024, 'Port must be between 1024 and 65535.').max(65535),
   maxConcurrentFiles: z.number().int().min(1).max(MAX_CONCURRENT_FILES),
-  autoAcceptFromKnown: z.boolean(),
   preserveFolders: z.boolean(),
   verifySha256: z.boolean(),
-  minimizeToTray: z.boolean(),
 });
 export type AppSettings = z.infer<typeof SettingsSchema>;
 
@@ -347,7 +345,6 @@ export interface TransferProgressEvent {
 }
 
 export interface AppBootstrap {
-  isMock: boolean;
   localDevice: LocalDeviceIdentity;
   settings: AppSettings;
   serverStatus: { listening: boolean; port: number; error?: string };
@@ -359,6 +356,7 @@ export const IPC_CHANNELS = {
   rescanDiscovery: 'localdrop:rescan-discovery',
   pickFiles: 'localdrop:pick-files',
   pickFolder: 'localdrop:pick-folder',
+  pickDirectory: 'localdrop:pick-directory',
   inspectPaths: 'localdrop:inspect-paths',
   sendFiles: 'localdrop:send-files',
   cancelTransfer: 'localdrop:cancel-transfer',
@@ -372,16 +370,15 @@ export const IPC_CHANNELS = {
 } as const;
 
 /**
- * Minimal typed bridge exposed to the renderer via contextBridge (Electron)
- * or replaced by the isolated mock bridge strictly in web preview mode.
+ * Typed bridge exposed to the renderer via contextBridge in Electron.
  */
 export interface LocalDropBridge {
-  readonly isMock: boolean;
   bootstrap(): Promise<AppBootstrap>;
   probeDevice(ip: string, port: number): Promise<PeerDevice>;
   rescanDiscovery(): Promise<void>;
   pickFiles(): Promise<PickedLocalFile[]>;
   pickFolder(): Promise<PickedFolderResult | null>;
+  pickDirectory(defaultPath?: string): Promise<string | null>;
   inspectPaths(paths: string[]): Promise<PickedLocalFile[]>;
   getPathForFile(file: File): string | null;
   sendFiles(input: SendFilesRequest): Promise<{ sessionId: string }>;
@@ -399,21 +396,4 @@ export interface LocalDropBridge {
   onServerStatus(
     callback: (status: { listening: boolean; port: number; error?: string }) => void
   ): () => void;
-  /** Optional preview-only hooks implemented exclusively by mockBridge.ts */
-  previewTriggerIncoming?: () => void;
-  previewApplyScene?: (
-    scene: 'default' | 'empty' | 'searching' | 'paused' | 'failed' | 'completed'
-  ) => {
-    transfers: SessionTransferEntry[];
-    activeTransfer: ActiveTransfer | null;
-    searching: boolean;
-  };
-}
-
-/**
- * Settings-only persistence interface (transfer history is never saved).
- */
-export interface SettingsRepository {
-  loadSettings(): AppSettings | null;
-  saveSettings(settings: AppSettings): void;
 }

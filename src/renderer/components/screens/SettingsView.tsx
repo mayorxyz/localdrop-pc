@@ -5,6 +5,7 @@ import {
   SettingsSchema,
   type DeviceType,
 } from '../../../shared/protocol';
+import { getBridge } from '../../bridge/runtime';
 import { useLocalDropStore } from '../../store/useLocalDropStore';
 
 function ToggleRow({
@@ -59,6 +60,15 @@ export function SettingsView() {
     setDraft(settings);
   }, [settings]);
 
+  async function handleBrowseDownloadDir() {
+    try {
+      const picked = await getBridge().pickDirectory(draft.downloadDir || undefined);
+      if (picked) setDraft({ ...draft, downloadDir: picked });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to open folder picker.');
+    }
+  }
+
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     const parsed = SettingsSchema.safeParse({
@@ -85,7 +95,7 @@ export function SettingsView() {
           Settings
         </h1>
         <p className="mt-1 text-[14px] text-muted-text">
-          Stored locally in browser storage for Stage 1 (atomic Electron userData JSON arrives in Stage 4).
+          Saved locally in this PC's LocalDrop app data folder.
         </p>
       </div>
 
@@ -148,6 +158,13 @@ export function SettingsView() {
                   className="h-10 w-full rounded-full border border-line/35 bg-white pl-10 pr-4 text-[14px] text-ink"
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => void handleBrowseDownloadDir()}
+                className="h-10 shrink-0 rounded-full border border-line px-4 text-[13px] text-ink transition-colors duration-150 hover:bg-bg"
+              >
+                Browse…
+              </button>
             </div>
             <p className="mt-1.5 text-[12px] text-muted-text">
               Writes stay inside this folder and append (1), (2) rather than overwriting.
@@ -193,13 +210,6 @@ export function SettingsView() {
 
           <div className="divide-y divide-line/15 border-t border-line/15 pt-2">
             <ToggleRow
-              id="toggle-auto-accept"
-              label="Auto-accept from known devices"
-              description="Off by default. Incoming transfers require explicit Accept until Stage 6 PIN pairing."
-              checked={draft.autoAcceptFromKnown}
-              onChange={(next) => setDraft({ ...draft, autoAcceptFromKnown: next })}
-            />
-            <ToggleRow
               id="toggle-folders"
               label="Preserve folder structure"
               description="Recreate nested subfolders safely after stripping traversal paths."
@@ -212,13 +222,6 @@ export function SettingsView() {
               description="Stream-hash each received file to confirm bit-exact delivery."
               checked={draft.verifySha256}
               onChange={(next) => setDraft({ ...draft, verifySha256: next })}
-            />
-            <ToggleRow
-              id="toggle-tray"
-              label="Keep running in system tray"
-              description="Continue listening for nearby devices when the window closes."
-              checked={draft.minimizeToTray}
-              onChange={(next) => setDraft({ ...draft, minimizeToTray: next })}
             />
           </div>
 
@@ -255,7 +258,7 @@ export function SettingsView() {
               <h2 className="text-[16px] font-medium">Trusted networks only</h2>
             </div>
             <p className="mt-2 text-[13px] leading-relaxed text-muted-text">
-              Until Stage 6 adds self-signed HTTPS certificates and PIN pairing, transfers run over plain HTTP on your local subnet. Only use LocalDrop on home, office, or hotspot Wi-Fi you trust.
+              Transfers run over plain HTTP directly on your local subnet without cloud relays. Only use LocalDrop on home, office, or hotspot Wi-Fi you trust.
             </p>
           </section>
 

@@ -1,7 +1,6 @@
 import {
   ArrowLeftRight,
   Laptop,
-  Radio,
   Settings,
 } from 'lucide-react';
 import { type NavTab, useLocalDropStore } from '../store/useLocalDropStore';
@@ -9,7 +8,6 @@ import { type NavTab, useLocalDropStore } from '../store/useLocalDropStore';
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof ArrowLeftRight }> = [
   { id: 'transfers', label: 'Transfers', icon: ArrowLeftRight },
   { id: 'devices', label: 'Devices', icon: Laptop },
-  { id: 'stream', label: 'Stream', icon: Radio },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

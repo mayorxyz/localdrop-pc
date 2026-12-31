@@ -26,6 +26,8 @@ let server: LocalDropServer;
 let discovery: LocalDropDiscovery;
 const client = new LocalDropClient();
 let serverStatus: AppBootstrap['serverStatus'] = { listening: false, port: 53318 };
+let isCleaningUp = false;
+let cleanupDone = false;
 
 function sendToRenderer<T>(channel: string, payload: T): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -83,7 +85,6 @@ function createWindow(): void {
 function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.bootstrap, (): AppBootstrap => {
     return {
-      isMock: false,
       localDevice: stateStore.getLocalDevice(),
       settings: stateStore.getSettings(),
       serverStatus,
@@ -119,6 +120,21 @@ function registerIpcHandlers(): void {
     });
     if (result.canceled || result.filePaths.length === 0) return null;
     return client.inspectFolderPath(result.filePaths[0]);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pickDirectory, async (_event, rawDefaultPath: unknown) => {
+    if (!mainWindow) return null;
+    const defaultPath =
+      typeof rawDefaultPath === 'string' && rawDefaultPath.trim().length > 0
+        ? rawDefaultPath
+        : app.getPath('downloads');
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose download folder',
+      defaultPath,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
   });
 
   ipcMain.handle(IPC_CHANNELS.inspectPaths, async (_event, rawPaths: unknown) => {
@@ -232,10 +248,20 @@ if (!singleInstance) {
     });
   });
 
-  app.on('before-quit', async () => {
-    client.close();
-    await discovery?.stop();
-    await server?.stop();
+  app.on('before-quit', (event) => {
+    if (cleanupDone) return;
+    event.preventDefault();
+    if (isCleaningUp) return;
+    isCleaningUp = true;
+    void (async () => {
+      try {
+        client.close();
+        await Promise.all([discovery?.stop(), server?.stop()]);
+      } finally {
+        cleanupDone = true;
+        app.quit();
+      }
+    })();
   });
 
   app.on('window-all-closed', () => {

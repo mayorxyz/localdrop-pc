@@ -64,10 +64,8 @@ export class MainStateStore {
         downloadDir: defaultDownloadDir,
         port: DEFAULT_PORT,
         maxConcurrentFiles: MAX_CONCURRENT_FILES,
-        autoAcceptFromKnown: false,
         preserveFolders: true,
         verifySha256: true,
-        minimizeToTray: true,
       };
     }
   }

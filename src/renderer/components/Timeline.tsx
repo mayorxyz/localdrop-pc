@@ -222,8 +222,6 @@ export function Timeline({ entries }: TimelineProps) {
   const cancelTransferEntry = useLocalDropStore((s) => s.cancelTransferEntry);
   const removeIncompleteEntry = useLocalDropStore((s) => s.removeIncompleteEntry);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
-  const isMockMode = useLocalDropStore((s) => s.isMockMode);
-  const applyDemoScene = useLocalDropStore((s) => s.applyDemoScene);
 
   return (
     <section aria-label="Current session transfers" className="relative pt-2">
@@ -283,15 +281,6 @@ export function Timeline({ entries }: TimelineProps) {
                   >
                     Send files
                   </button>
-                  {isMockMode && (
-                    <button
-                      type="button"
-                      onClick={() => applyDemoScene('default')}
-                      className="h-10 rounded-full border border-line px-5 text-[14px] font-normal text-ink transition-colors duration-150 hover:bg-bg"
-                    >
-                      Load preview
-                    </button>
-                  )}
                 </>
               )}
             </div>

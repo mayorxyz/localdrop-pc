@@ -1,22 +1,19 @@
 import type { LocalDropBridge } from '../../shared/protocol';
-import { createMockBridge } from './mockBridge';
-
-let cachedBridge: LocalDropBridge | null = null;
 
 /**
- * Returns the real Electron preload bridge when running inside Electron,
- * or the isolated mock bridge strictly in browser preview mode.
+ * Returns the Electron preload bridge injected into the renderer.
+ * If the preload bridge is unavailable (for example the renderer was opened
+ * in a plain browser), initialization fails loudly.
  */
 export function getBridge(): LocalDropBridge {
-  if (cachedBridge) return cachedBridge;
   if (typeof window !== 'undefined' && window.localdrop) {
-    cachedBridge = window.localdrop;
-    return cachedBridge;
+    return window.localdrop;
   }
-  cachedBridge = createMockBridge();
-  return cachedBridge;
+  throw new Error(
+    'LocalDrop networking bridge is unavailable. Run the app through Electron.'
+  );
 }
 
 export function isElectronRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.localdrop && !window.localdrop.isMock);
+  return typeof window !== 'undefined' && Boolean(window.localdrop);
 }

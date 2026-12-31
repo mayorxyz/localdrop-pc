@@ -382,12 +382,13 @@ export class LocalDropDiscovery {
     const now = Date.now();
     let changed = false;
 
-    for (const [id, tracked] of this.peers) {
-      // Keep manually added peers visible even if UDP multicast is blocked on the router
+    for (const [, tracked] of this.peers) {
+      // Keep manually added peers online even if UDP multicast is blocked on the router;
+      // sending to them probes the real HTTP endpoint directly.
       if (tracked.device.source === 'manual') continue;
 
-      if (now - tracked.lastSeenAtMs > this.deviceTimeoutMs) {
-        this.peers.delete(id);
+      if (tracked.device.online && now - tracked.lastSeenAtMs > this.deviceTimeoutMs) {
+        tracked.device = { ...tracked.device, online: false };
         changed = true;
       }
     }

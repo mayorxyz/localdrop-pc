@@ -14,8 +14,6 @@ import {
 } from '../shared/protocol';
 
 const bridge: LocalDropBridge = {
-  isMock: false,
-
   bootstrap(): Promise<AppBootstrap> {
     return ipcRenderer.invoke(IPC_CHANNELS.bootstrap);
   },
@@ -34,6 +32,10 @@ const bridge: LocalDropBridge = {
 
   pickFolder(): Promise<PickedFolderResult | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.pickFolder);
+  },
+
+  pickDirectory(defaultPath?: string): Promise<string | null> {
+    return ipcRenderer.invoke(IPC_CHANNELS.pickDirectory, defaultPath);
   },
 
   inspectPaths(paths: string[]): Promise<PickedLocalFile[]> {

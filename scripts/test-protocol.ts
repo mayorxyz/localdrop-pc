@@ -694,8 +694,8 @@ async function main(): Promise<void> {
 
     // 12. UDP discovery self-ignore (+ peer appear / silence drop when OS permits loopback multicast)
     const testDiscPort = 54329;
-    let peersA: Array<{ id: string }> = [];
-    let peersB: Array<{ id: string }> = [];
+    let peersA: Array<{ id: string; online?: boolean }> = [];
+    let peersB: Array<{ id: string; online?: boolean }> = [];
     const loopbackIfaces = [
       { name: 'lo', address: '127.0.0.1', netmask: '255.0.0.0', broadcast: '127.255.255.255' },
     ];
@@ -732,8 +732,9 @@ async function main(): Promise<void> {
     await discB.stop();
     if (aSeesB && bSeesA) {
       await new Promise((r) => setTimeout(r, 1100));
-      assert.equal(peersA.length, 0, 'Silent peer B must be dropped after timeout');
-      console.log('PASS 12: UDP discovery self-ignore, mutual appear, and silence drop verified');
+      const silentPeer = peersA.find((p) => p.id === 'disc-device-b');
+      assert.equal(silentPeer?.online, false, 'Silent peer B must be marked offline after timeout');
+      console.log('PASS 12: UDP discovery self-ignore, mutual appear, and offline timeout verified');
     } else {
       console.log(
         'PASS 12 (partial): Self-ignore verified; loopback multicast/broadcast blocked by OS firewall in CI'

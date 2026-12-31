@@ -1,52 +1,21 @@
-import { type ChangeEvent, useRef } from 'react';
 import { Send, Upload, X } from 'lucide-react';
-import { formatBytes, inferCategory, sanitizeFileName } from '../../shared/format';
-import { getBridge } from '../bridge/runtime';
+import { formatBytes } from '../../shared/format';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceAvatar } from './DeviceAvatar';
 import { FileChip } from './FileChip';
 
 export function DropOverlay() {
   const isDraggingFiles = useLocalDropStore((s) => s.isDraggingFiles);
-  const isMockMode = useLocalDropStore((s) => s.isMockMode);
   const pendingDrop = useLocalDropStore((s) => s.pendingDrop);
   const devices = useLocalDropStore((s) => s.devices);
   const clearPendingDrop = useLocalDropStore((s) => s.clearPendingDrop);
-  const stageDroppedFiles = useLocalDropStore((s) => s.stageDroppedFiles);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
   const sendPendingDropToDevice = useLocalDropStore((s) => s.sendPendingDropToDevice);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  function handlePickLocalFiles(e: ChangeEvent<HTMLInputElement>) {
-    const list = e.target.files;
-    if (!list || list.length === 0) return;
-    const bridge = getBridge();
-    const files = Array.from(list).map((file, idx) => ({
-      id: `local-${Date.now()}-${idx}`,
-      name: sanitizeFileName(file.name),
-      size: file.size,
-      mime: file.type || 'application/octet-stream',
-      category: inferCategory(file.name, file.type),
-      localPath: bridge.getPathForFile(file) ?? undefined,
-    }));
-    stageDroppedFiles(files);
-    e.target.value = '';
-  }
 
   const onlineDevices = devices.filter((d) => d.online);
 
   return (
     <>
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        onChange={handlePickLocalFiles}
-        className="hidden"
-        aria-hidden="true"
-      />
-
       {/* Full-window drag target with dashed #EFFF4F accent outline */}
       {isDraggingFiles && (
         <div
@@ -112,9 +81,7 @@ export function DropOverlay() {
               />
               <button
                 type="button"
-                onClick={() =>
-                  isMockMode ? fileInputRef.current?.click() : void openFilePicker()
-                }
+                onClick={() => void openFilePicker()}
                 className="ml-auto inline-flex h-8 items-center rounded-full border border-line/40 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-white"
               >
                 Change files

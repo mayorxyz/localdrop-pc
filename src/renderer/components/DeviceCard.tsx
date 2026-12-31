@@ -1,4 +1,4 @@
-import { FolderPlus, FolderUp, Inbox, ShieldAlert } from 'lucide-react';
+import { FolderPlus, FolderUp, ShieldAlert } from 'lucide-react';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceAvatar } from './DeviceAvatar';
 
@@ -12,10 +12,8 @@ const TYPE_LABEL = {
 export function DeviceCard() {
   const settings = useLocalDropStore((s) => s.settings);
   const localDevice = useLocalDropStore((s) => s.localDevice);
-  const isMockMode = useLocalDropStore((s) => s.isMockMode);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
   const openFolderPicker = useLocalDropStore((s) => s.openFolderPicker);
-  const triggerSampleIncomingRequest = useLocalDropStore((s) => s.triggerSampleIncomingRequest);
 
   return (
     <section
@@ -63,20 +61,9 @@ export function DeviceCard() {
         </button>
       </div>
 
-      {isMockMode && (
-        <button
-          type="button"
-          onClick={triggerSampleIncomingRequest}
-          className="mt-2 flex h-9 w-full items-center justify-center gap-2 whitespace-nowrap rounded-full bg-bg px-4 text-[13px] font-normal text-ink transition-colors duration-150 hover:bg-white"
-        >
-          <Inbox className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-          <span>Preview incoming request</span>
-        </button>
-      )}
-
       <div className="mt-5 flex items-center gap-2 border-t border-line/20 pt-4 text-[12px] text-muted-text">
         <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-        <span>Trusted networks only · HTTP until Stage 6</span>
+        <span>Trusted local networks only · LAN HTTP</span>
       </div>
     </section>
   );
