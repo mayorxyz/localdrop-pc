@@ -28,6 +28,6 @@ nsis:
   shortcutName: LocalDrop
   uninstallDisplayName: '${productName} ${version}'
   deleteAppDataOnUninstall: false
-  include: build/installer.nsh
+  include: packaging/installer.nsh
 portable:
   artifactName: '${productName}-Portable-${version}.${ext}'
