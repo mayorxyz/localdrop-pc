@@ -151,6 +151,26 @@ async function verifyPreloadInStrictSandbox(preloadCode: string, label: string):
   assert.equal(resolvedDropPath, 'C:\\fake\\photo.jpg');
 }
 
+function extractAsarFileText(archivePath: string, relativePosixPath: string): string {
+  const cleanPosix = relativePosixPath.replace(/^\/+/, '');
+  const candidates = [
+    cleanPosix.replace(/\//g, path.sep),
+    path.normalize(cleanPosix),
+    cleanPosix,
+    `/${cleanPosix}`,
+    `\\${cleanPosix.replace(/\//g, '\\')}`,
+  ];
+  let lastError: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      return asar.extractFile(archivePath, candidate).toString('utf8');
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 async function main(): Promise<void> {
   const root = process.cwd();
   const mainCjsPath = path.join(root, 'out', 'main', 'index.cjs');
@@ -230,7 +250,7 @@ async function main(): Promise<void> {
     assert.equal(entries.has(resolvedPreloadInAsar), true, `Resolved preload path not in app.asar: ${resolvedPreloadInAsar}`);
     assert.equal(entries.has(resolvedRendererInAsar), true, `Resolved renderer path not in app.asar: ${resolvedRendererInAsar}`);
 
-    const asarPreloadBytes = asar.extractFile(asarPath, 'out/preload/index.cjs').toString('utf8');
+    const asarPreloadBytes = extractAsarFileText(asarPath, 'out/preload/index.cjs');
     await verifyPreloadInStrictSandbox(asarPreloadBytes, `app.asar (${path.basename(asarPath)})`);
     console.log(`PASS: Verified packaged app.asar (${asarPath}) preload, renderer, main CJS, and sandbox execution`);
   } finally {
