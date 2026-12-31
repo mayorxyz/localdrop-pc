@@ -153,8 +153,8 @@ function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
-    minWidth: 960,
-    minHeight: 640,
+    minWidth: 420,
+    minHeight: 500,
     show: !isSmokeTest,
     backgroundColor: '#E0E0D8',
     title: 'LocalDrop',
