@@ -8,9 +8,11 @@
   --color-bg: #E0E0D8;
   --color-surface: #EAEAE3;
   --color-surface-dim: #D5D5CC;
+  --color-card: #FFFFFF;
   --color-topbar: #5F605C;
   --color-chip-grey: #8B8C89;
   --color-ink: #161616;
+  --color-on-ink: #FFFFFF;
   --color-muted: #7A7B75;
   --color-muted-text: #555650;
   --color-accent: #EFFF4F;
@@ -19,6 +21,27 @@
 }
 
 @layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+    --color-bg: #151613;
+    --color-surface: #1F211C;
+    --color-surface-dim: #2A2D26;
+    --color-card: #262922;
+    --color-topbar: #0E0F0D;
+    --color-chip-grey: #4D5048;
+    --color-ink: #F1F1EA;
+    --color-on-ink: #151613;
+    --color-muted: #8E9086;
+    --color-muted-text: #A9ABA0;
+    --color-accent: #EFFF4F;
+    --color-line: #494C44;
+    --color-error: #EA7366;
+  }
+
   html,
   body {
     background-color: var(--color-bg);
@@ -69,15 +92,15 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #E0E0D8;
+  background: var(--color-bg);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #8B8C89;
+  background: var(--color-chip-grey);
   border-radius: 999px;
-  border: 2px solid #E0E0D8;
+  border: 2px solid var(--color-bg);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #5F605C;
+  background: var(--color-muted);
 }

@@ -53,7 +53,7 @@ export function FileChip({ files, folderName, totalBytes, compact = false }: Fil
           : files.map((f) => `${f.name} (${formatBytes(f.size)})`).join('\n')
       }
     >
-      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white text-ink">
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-card text-ink">
         <Icon className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
       </span>
       <span className="truncate text-[13px] font-medium leading-none">{label}</span>

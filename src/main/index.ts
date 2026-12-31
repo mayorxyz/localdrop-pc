@@ -1,22 +1,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import { z } from 'zod';
 import {
   CancelTransferSchema,
+  DEFAULT_PORT,
+  DISCOVERY_MULTICAST_GROUP,
+  DISCOVERY_PORT,
   IPC_CHANNELS,
   IncomingDecisionSchema,
-  ManualIpInputSchema,
+  QrConnectInputSchema,
   RemoveIncompleteSchema,
   SendFilesRequestSchema,
   SettingsSchema,
   type AppBootstrap,
+  type DiscoveryStatus,
+  type FirewallStatus,
   type IncomingRequest,
   type PeerDevice,
   type TransferProgressEvent,
 } from '../shared/protocol';
 import { LocalDropClient } from './client';
 import { LocalDropDiscovery } from './discovery';
+import { allowWindowsFirewall, checkWindowsFirewall } from './firewall';
 import { LocalDropServer } from './server';
 import { MainStateStore } from './state';
 
@@ -25,7 +31,19 @@ let stateStore: MainStateStore;
 let server: LocalDropServer;
 let discovery: LocalDropDiscovery;
 const client = new LocalDropClient();
-let serverStatus: AppBootstrap['serverStatus'] = { listening: false, port: 53318 };
+let serverStatus: AppBootstrap['serverStatus'] = { listening: false, port: DEFAULT_PORT };
+let discoveryStatus: DiscoveryStatus = {
+  active: false,
+  port: DISCOVERY_PORT,
+  multicastGroup: DISCOVERY_MULTICAST_GROUP,
+  interfaceCount: 0,
+};
+let firewallStatus: FirewallStatus = {
+  platform: process.platform,
+  supported: process.platform === 'win32',
+  allowed: process.platform !== 'win32',
+  message: '',
+};
 let isCleaningUp = false;
 let cleanupDone = false;
 
@@ -84,22 +102,36 @@ function createWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.bootstrap, (): AppBootstrap => {
+    const { fallbackNotice } = stateStore.ensureSaveLocation();
     return {
       localDevice: stateStore.getLocalDevice(),
       settings: stateStore.getSettings(),
       serverStatus,
+      discoveryStatus,
+      firewallStatus,
+      downloadDirNotice: fallbackNotice ?? stateStore.getDownloadDirNotice(),
     };
   });
 
-  ipcMain.handle(IPC_CHANNELS.probeDevice, async (_event, rawInput: unknown) => {
-    const parsed = ManualIpInputSchema.parse(rawInput);
-    const peer = await client.probeDevice(parsed.ip, parsed.port);
-    discovery?.upsertManualDevice(peer);
+  ipcMain.handle(IPC_CHANNELS.connectByQr, async (_event, rawInput: unknown) => {
+    const { raw } = QrConnectInputSchema.parse(rawInput);
+    const peer = await client.connectByQr(raw, stateStore.getLocalDevice());
+    discovery?.upsertQrDevice(peer);
     return peer;
   });
 
   ipcMain.handle(IPC_CHANNELS.rescanDiscovery, () => {
     discovery?.announce();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.checkFirewall, async () => {
+    firewallStatus = await checkWindowsFirewall(stateStore.getSettings().port);
+    return firewallStatus;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.allowFirewall, async () => {
+    firewallStatus = await allowWindowsFirewall(stateStore.getSettings().port);
+    return firewallStatus;
   });
 
   ipcMain.handle(IPC_CHANNELS.pickFiles, async () => {
@@ -129,7 +161,7 @@ function registerIpcHandlers(): void {
         ? rawDefaultPath
         : app.getPath('downloads');
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: 'Choose download folder',
+      title: 'Choose save location',
       defaultPath,
       properties: ['openDirectory', 'createDirectory'],
     });
@@ -178,9 +210,17 @@ function registerIpcHandlers(): void {
     const prevPort = stateStore.getSettings().port;
     const validated = SettingsSchema.parse(rawSettings);
     const saved = await stateStore.updateSettings(validated);
+    const notice = stateStore.getDownloadDirNotice();
+    if (notice) {
+      sendToRenderer(IPC_CHANNELS.onSaveLocationNotice, {
+        downloadDir: saved.downloadDir,
+        notice,
+      });
+    }
     if (saved.port !== prevPort) {
       serverStatus = await server.start(saved.port);
       sendToRenderer(IPC_CHANNELS.onServerStatus, serverStatus);
+      firewallStatus = await checkWindowsFirewall(saved.port);
     }
     discovery?.announce();
     return saved;
@@ -199,6 +239,15 @@ if (!singleInstance) {
   });
 
   app.whenReady().then(async () => {
+    // Allow camera permission strictly for QR scanning inside the renderer
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      if (permission === 'media') {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+
     const defaultDownloadDir = path.join(app.getPath('downloads'), 'LocalDrop');
     stateStore = new MainStateStore(app.getPath('userData'), defaultDownloadDir);
 
@@ -207,12 +256,24 @@ if (!singleInstance) {
         const id = stateStore.getLocalDevice();
         return { id: id.id, name: id.name, type: id.type, os: id.os, port: id.port };
       },
-      getSettings: () => stateStore.getSettings(),
+      getSettings: () => {
+        const { dir, fallbackNotice } = stateStore.ensureSaveLocation();
+        if (fallbackNotice) {
+          sendToRenderer(IPC_CHANNELS.onSaveLocationNotice, {
+            downloadDir: dir,
+            notice: fallbackNotice,
+          });
+        }
+        return stateStore.getSettings();
+      },
       onIncomingRequest: (req: IncomingRequest) => {
         sendToRenderer(IPC_CHANNELS.onIncomingRequest, req);
       },
       onTransferEvent: (event: TransferProgressEvent) => {
         sendToRenderer(IPC_CHANNELS.onTransferEvent, event);
+      },
+      onPeerHello: (peer: PeerDevice) => {
+        discovery?.upsertQrDevice(peer);
       },
       onStatusChange: (status) => {
         serverStatus = status;
@@ -228,20 +289,32 @@ if (!singleInstance) {
       onDevicesUpdated: (devices: PeerDevice[]) => {
         sendToRenderer(IPC_CHANNELS.onDevicesUpdated, devices);
       },
+      onStatusChange: (status: DiscoveryStatus) => {
+        discoveryStatus = status;
+        sendToRenderer(IPC_CHANNELS.onDiscoveryStatus, status);
+      },
     });
 
     registerIpcHandlers();
     createWindow();
 
+    firewallStatus = await checkWindowsFirewall(stateStore.getSettings().port);
     serverStatus = await server.start(stateStore.getSettings().port);
     sendToRenderer(IPC_CHANNELS.onServerStatus, serverStatus);
 
     try {
-      await discovery.start();
+      discoveryStatus = await discovery.start();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Discovery unavailable';
-      sendToRenderer(IPC_CHANNELS.onServerStatus, { ...serverStatus, error: msg });
+      discoveryStatus = {
+        active: false,
+        port: DISCOVERY_PORT,
+        multicastGroup: DISCOVERY_MULTICAST_GROUP,
+        interfaceCount: 0,
+        error: msg,
+      };
     }
+    sendToRenderer(IPC_CHANNELS.onDiscoveryStatus, discoveryStatus);
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

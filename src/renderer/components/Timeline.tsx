@@ -105,7 +105,7 @@ function TimelineItemCard({
   return (
     <article
       className={`w-full rounded-[24px] p-4 transition-colors duration-150 ${
-        entry.status === 'sending' ? 'bg-white' : 'bg-surface'
+        entry.status === 'sending' ? 'bg-card' : 'bg-surface'
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -202,7 +202,7 @@ function TimelineItemCard({
             <button
               type="button"
               onClick={() => onRetry(entry.id)}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-ink px-3 text-[12px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-ink px-3 text-[12px] font-normal text-on-ink transition-opacity duration-150 hover:opacity-85"
             >
               <RotateCcw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
               <span>Retry</span>
@@ -242,7 +242,7 @@ export function Timeline({ entries }: TimelineProps) {
             className="absolute left-5 top-0 bottom-0 w-px -translate-x-1/2 bg-line/40 lg:left-1/2"
           />
           <div className="relative mx-auto max-w-md rounded-[24px] bg-surface p-8 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-white text-ink">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-card text-ink">
               {isSearching ? (
                 <Search className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
               ) : (
@@ -258,7 +258,7 @@ export function Timeline({ entries }: TimelineProps) {
             </h3>
             <p className="mt-2 text-[14px] leading-relaxed text-muted-text">
               {isSearching
-                ? 'Listening on 224.0.0.167:53318 for nearby LocalDrop devices.'
+                ? 'Listening on 224.0.0.167:45454 for nearby devices.'
                 : activeFilter !== 'all'
                   ? 'Try switching back to All to see active session items.'
                   : 'Transfers appear here while LocalDrop is open and clear automatically when you close the app.'}
@@ -268,7 +268,7 @@ export function Timeline({ entries }: TimelineProps) {
                 <button
                   type="button"
                   onClick={resetFilters}
-                  className="h-10 rounded-full bg-ink px-5 text-[14px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+                  className="h-10 rounded-full bg-ink px-5 text-[14px] font-normal text-on-ink transition-opacity duration-150 hover:opacity-85"
                 >
                   Show all
                 </button>
@@ -277,7 +277,7 @@ export function Timeline({ entries }: TimelineProps) {
                   <button
                     type="button"
                     onClick={() => void openFilePicker()}
-                    className="h-10 rounded-full bg-ink px-5 text-[14px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+                    className="h-10 rounded-full bg-ink px-5 text-[14px] font-normal text-on-ink transition-opacity duration-150 hover:opacity-85"
                   >
                     Send files
                   </button>
@@ -295,9 +295,9 @@ export function Timeline({ entries }: TimelineProps) {
 
           {isSearching && (
             <div className="relative z-10 mb-6 flex justify-start pl-12 lg:justify-center lg:pl-0">
-              <div className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-1.5 text-[13px] text-ink">
+              <div className="inline-flex items-center gap-2 rounded-full bg-card px-4 py-1.5 text-[13px] text-ink">
                 <Search className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-                <span>Searching nearby devices on 224.0.0.167:53318…</span>
+                <span>Searching nearby devices on 224.0.0.167:45454…</span>
               </div>
             </div>
           )}

@@ -8,12 +8,16 @@ import {
 } from '../../shared/format';
 import {
   DEFAULT_PORT,
+  DISCOVERY_MULTICAST_GROUP,
+  DISCOVERY_PORT,
   MAX_CONCURRENT_FILES,
   type ActiveTransfer,
   type AppSettings,
+  type DiscoveryStatus,
   type DuplicatePolicy,
   type FileCategory,
   type FileMeta,
+  type FirewallStatus,
   type IncomingRequest,
   type LocalDeviceIdentity,
   type PeerDevice,
@@ -23,9 +27,10 @@ import {
   type TransferProgressEvent,
   type TransferStatus,
 } from '../../shared/protocol';
-import { getBridge } from '../bridge/runtime';
+import { getBridge, isElectronRuntime } from '../bridge/runtime';
 
 export type NavTab = 'transfers' | 'devices' | 'settings';
+export type ThemeMode = 'system' | 'light' | 'dark';
 export type FilterKey =
   | 'all'
   | 'sending'
@@ -34,6 +39,35 @@ export type FilterKey =
   | 'images'
   | 'documents'
   | 'other';
+
+const THEME_STORAGE_KEY = 'localdrop-theme';
+
+function readStoredTheme(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'system';
+}
+
+function resolveTheme(mode: ThemeMode): 'light' | 'dark' {
+  if (mode === 'light' || mode === 'dark') return mode;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function applyThemeClass(resolved: 'light' | 'dark'): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle('dark', resolved === 'dark');
+}
+
+const initialThemeMode: ThemeMode = typeof window !== 'undefined' ? readStoredTheme() : 'system';
+const initialResolvedTheme: 'light' | 'dark' = resolveTheme(initialThemeMode);
+applyThemeClass(initialResolvedTheme);
 
 interface PendingDrop {
   folderName?: string;
@@ -44,12 +78,18 @@ interface PendingDrop {
 
 interface LocalDropState {
   initialized: boolean;
+  bridgeUnavailable: boolean;
   serverStatus: { listening: boolean; port: number; error?: string };
+  discoveryStatus: DiscoveryStatus;
+  firewallStatus: FirewallStatus;
+  downloadDirNotice: string | null;
   localDevice: LocalDeviceIdentity;
 
   activeTab: NavTab;
   activeFilter: FilterKey;
   sortOrder: 'newest' | 'largest';
+  theme: ThemeMode;
+  resolvedTheme: 'light' | 'dark';
   settings: AppSettings;
   devices: PeerDevice[];
   isSearchingDevices: boolean;
@@ -68,7 +108,10 @@ interface LocalDropState {
   setActiveFilter: (filter: FilterKey) => void;
   toggleSortOrder: () => void;
   resetFilters: () => void;
-  updateSettings: (next: AppSettings) => Promise<void>;
+  setTheme: (mode: ThemeMode) => void;
+  toggleTheme: () => void;
+  syncSystemTheme: () => void;
+  updateSettings: (next: AppSettings, toastOverride?: string) => Promise<AppSettings>;
 
   // Current-session transfer actions
   cancelActiveTransfer: () => Promise<void>;
@@ -78,9 +121,10 @@ interface LocalDropState {
   removeIncompleteEntry: (entryId: string) => Promise<void>;
   clearCompleted: () => void;
 
-  // Discovery & manual IP
-  addManualDevice: (ip: string, port: number) => Promise<void>;
+  // Discovery, QR pairing & Windows Firewall
+  connectByQr: (raw: string) => Promise<void>;
   refreshDiscovery: () => Promise<void>;
+  allowFirewall: () => Promise<void>;
 
   // Incoming request
   acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
@@ -109,10 +153,11 @@ const emptySettings: AppSettings = {
 
 const emptyLocalDevice: LocalDeviceIdentity = {
   id: '',
-  name: 'LocalDrop',
+  name: 'localdrop',
   type: 'desktop',
   os: '',
   ip: '0.0.0.0',
+  ips: [],
   port: DEFAULT_PORT,
   subnet: '',
   online: false,
@@ -120,12 +165,28 @@ const emptyLocalDevice: LocalDeviceIdentity = {
 
 export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   initialized: false,
+  bridgeUnavailable: false,
   serverStatus: { listening: false, port: DEFAULT_PORT },
+  discoveryStatus: {
+    active: false,
+    port: DISCOVERY_PORT,
+    multicastGroup: DISCOVERY_MULTICAST_GROUP,
+    interfaceCount: 0,
+  },
+  firewallStatus: {
+    platform: '',
+    supported: false,
+    allowed: true,
+    message: '',
+  },
+  downloadDirNotice: null,
   localDevice: emptyLocalDevice,
 
   activeTab: 'transfers',
   activeFilter: 'all',
   sortOrder: 'newest',
+  theme: initialThemeMode,
+  resolvedTheme: initialResolvedTheme,
   settings: emptySettings,
   devices: [],
   isSearchingDevices: false,
@@ -137,6 +198,14 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   toastMessage: null,
 
   initializeRuntime: async () => {
+    if (!isElectronRuntime()) {
+      set({
+        initialized: true,
+        bridgeUnavailable: true,
+        toastMessage: null,
+      });
+      return () => {};
+    }
     const activeBridge = getBridge();
     const unsubDevices = activeBridge.onDevicesUpdated((nextDevices) => {
       set({ devices: nextDevices });
@@ -150,6 +219,16 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     const unsubStatus = activeBridge.onServerStatus((status) => {
       set({ serverStatus: status });
     });
+    const unsubDiscoveryStatus = activeBridge.onDiscoveryStatus((status) => {
+      set({ discoveryStatus: status });
+    });
+    const unsubSaveNotice = activeBridge.onSaveLocationNotice(({ downloadDir, notice }) => {
+      set((state) => ({
+        settings: { ...state.settings, downloadDir },
+        downloadDirNotice: notice,
+        toastMessage: notice,
+      }));
+    });
 
     try {
       const boot = await activeBridge.bootstrap();
@@ -158,12 +237,21 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         localDevice: boot.localDevice,
         settings: boot.settings,
         serverStatus: boot.serverStatus,
+        discoveryStatus: boot.discoveryStatus,
+        firewallStatus: boot.firewallStatus,
+        downloadDirNotice: boot.downloadDirNotice ?? null,
         // Current session starts empty on every launch
         transfers: [],
       });
-      if (boot.serverStatus.error) {
+      if (boot.downloadDirNotice) {
+        set({ toastMessage: boot.downloadDirNotice });
+      } else if (boot.serverStatus.error) {
         set({
           toastMessage: `Server error on port ${boot.serverStatus.port}: ${boot.serverStatus.error}`,
+        });
+      } else if (boot.discoveryStatus.error) {
+        set({
+          toastMessage: boot.discoveryStatus.error,
         });
       }
     } catch (err) {
@@ -178,6 +266,8 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       unsubIncoming();
       unsubTransfer();
       unsubStatus();
+      unsubDiscoveryStatus();
+      unsubSaveNotice();
     };
   },
 
@@ -313,18 +403,54 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     })),
   resetFilters: () => set({ activeFilter: 'all', sortOrder: 'newest' }),
 
-  updateSettings: async (next) => {
+  setTheme: (mode) => {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage errors
+    }
+    const resolved = resolveTheme(mode);
+    applyThemeClass(resolved);
+    set({ theme: mode, resolvedTheme: resolved });
+  },
+
+  toggleTheme: () => {
+    const next: ThemeMode = get().resolvedTheme === 'dark' ? 'light' : 'dark';
+    get().setTheme(next);
+  },
+
+  syncSystemTheme: () => {
+    const mode = get().theme;
+    if (mode !== 'system') return;
+    const resolved = resolveTheme('system');
+    applyThemeClass(resolved);
+    set({ resolvedTheme: resolved });
+  },
+
+  updateSettings: async (next, toastOverride) => {
+    if (!isElectronRuntime()) {
+      const err = new Error('Open the LocalDrop desktop app (Electron) to save PC settings.');
+      set({ toastMessage: err.message });
+      throw err;
+    }
     const saved = await getBridge().updateSettings(next);
+    const fellBack = saved.downloadDir !== next.downloadDir.trim();
     set((state) => ({
       settings: saved,
+      downloadDirNotice: fellBack
+        ? state.downloadDirNotice
+        : null,
       localDevice: {
         ...state.localDevice,
         name: saved.deviceName,
         type: saved.deviceType,
         port: saved.port,
       },
-      toastMessage: 'Settings saved locally',
+      toastMessage: fellBack
+        ? state.toastMessage
+        : (toastOverride ?? 'Settings saved locally'),
     }));
+    return saved;
   },
 
   cancelActiveTransfer: async () => {
@@ -432,25 +558,25 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       };
     }),
 
-  addManualDevice: async (ip, port) => {
+  connectByQr: async (raw) => {
     set({ isSearchingDevices: true });
     try {
-      const peer = await getBridge().probeDevice(ip, port);
+      const peer = await getBridge().connectByQr(raw);
       set((state) => {
-        const existing = state.devices.find((d) => d.id === peer.id || d.ip === peer.ip);
+        const existing = state.devices.find((d) => d.id === peer.id);
         const devices = existing
-          ? state.devices.map((d) => (d.id === existing.id ? peer : d))
+          ? state.devices.map((d) => (d.id === peer.id ? peer : d))
           : [peer, ...state.devices];
         return {
           devices,
           isSearchingDevices: false,
-          toastMessage: `Connected to ${peer.name} (${peer.ip}:${peer.port})`,
+          toastMessage: `Paired with ${peer.name} via QR code`,
         };
       });
     } catch (err) {
       set({
         isSearchingDevices: false,
-        toastMessage: err instanceof Error ? err.message : `Could not reach ${ip}:${port}`,
+        toastMessage: err instanceof Error ? err.message : 'Unable to connect via QR code.',
       });
       throw err;
     }
@@ -469,6 +595,21 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       window.setTimeout(() => {
         set({ isSearchingDevices: false });
       }, 900);
+    }
+  },
+
+  allowFirewall: async () => {
+    try {
+      const status = await getBridge().allowFirewall();
+      set({
+        firewallStatus: status,
+        toastMessage: status.allowed ? 'Windows Firewall rules added' : status.message,
+      });
+    } catch (err) {
+      set({
+        toastMessage:
+          err instanceof Error ? err.message : 'Unable to update Windows Firewall rules.',
+      });
     }
   },
 

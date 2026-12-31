@@ -3,7 +3,9 @@ import {
   IPC_CHANNELS,
   type AppBootstrap,
   type AppSettings,
+  type DiscoveryStatus,
   type DuplicatePolicy,
+  type FirewallStatus,
   type IncomingRequest,
   type LocalDropBridge,
   type PeerDevice,
@@ -18,8 +20,8 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.bootstrap);
   },
 
-  probeDevice(ip: string, port: number): Promise<PeerDevice> {
-    return ipcRenderer.invoke(IPC_CHANNELS.probeDevice, { ip, port });
+  connectByQr(raw: string): Promise<PeerDevice> {
+    return ipcRenderer.invoke(IPC_CHANNELS.connectByQr, { raw });
   },
 
   rescanDiscovery(): Promise<void> {
@@ -75,6 +77,14 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.updateSettings, settings);
   },
 
+  checkFirewall(): Promise<FirewallStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.checkFirewall);
+  },
+
+  allowFirewall(): Promise<FirewallStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.allowFirewall);
+  },
+
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void {
     const listener = (_event: Electron.IpcRendererEvent, devices: PeerDevice[]) =>
       callback(devices);
@@ -104,6 +114,24 @@ const bridge: LocalDropBridge = {
     ) => callback(status);
     ipcRenderer.on(IPC_CHANNELS.onServerStatus, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.onServerStatus, listener);
+  },
+
+  onDiscoveryStatus(callback: (status: DiscoveryStatus) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, status: DiscoveryStatus) =>
+      callback(status);
+    ipcRenderer.on(IPC_CHANNELS.onDiscoveryStatus, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onDiscoveryStatus, listener);
+  },
+
+  onSaveLocationNotice(
+    callback: (payload: { downloadDir: string; notice: string }) => void
+  ): () => void {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { downloadDir: string; notice: string }
+    ) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.onSaveLocationNotice, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onSaveLocationNotice, listener);
   },
 };
 

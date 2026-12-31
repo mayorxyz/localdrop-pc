@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { inferCategory, sanitizeFileName } from '../shared/format';
-import { getBridge } from './bridge/runtime';
+import { getBridge, isElectronRuntime } from './bridge/runtime';
 import { useLocalDropStore } from './store/useLocalDropStore';
 import { DropOverlay } from './components/DropOverlay';
 import { IncomingRequestModal } from './components/IncomingRequestModal';
@@ -11,6 +11,7 @@ import { TransfersView } from './components/screens/TransfersView';
 
 export function AppShell() {
   const activeTab = useLocalDropStore((s) => s.activeTab);
+  const bridgeUnavailable = useLocalDropStore((s) => s.bridgeUnavailable);
   const toastMessage = useLocalDropStore((s) => s.toastMessage);
   const clearToast = useLocalDropStore((s) => s.clearToast);
   const initializeRuntime = useLocalDropStore((s) => s.initializeRuntime);
@@ -20,8 +21,18 @@ export function AppShell() {
   const declineIncomingRequest = useLocalDropStore((s) => s.declineIncomingRequest);
   const incomingRequest = useLocalDropStore((s) => s.incomingRequest);
   const pendingDrop = useLocalDropStore((s) => s.pendingDrop);
+  const syncSystemTheme = useLocalDropStore((s) => s.syncSystemTheme);
 
   const dragCounter = useRef(0);
+
+  // Follow OS color scheme when theme is set to "system"
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => syncSystemTheme();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [syncSystemTheme]);
 
   // Wire real Electron IPC events
   useEffect(() => {
@@ -84,6 +95,7 @@ export function AppShell() {
       setDraggingFiles(false);
       const dropped = e.dataTransfer?.files;
       if (!dropped || dropped.length === 0) return;
+      if (!isElectronRuntime()) return;
       const bridge = getBridge();
       const files = Array.from(dropped).map((file, idx) => ({
         id: `drop-${Date.now()}-${idx}`,
@@ -112,6 +124,17 @@ export function AppShell() {
     <div className="flex min-h-screen flex-col bg-bg text-ink">
       <TopBar />
 
+      {bridgeUnavailable && (
+        <div
+          role="status"
+          className="mx-auto mt-4 w-full max-w-[1360px] px-5 md:px-8"
+        >
+          <div className="rounded-[20px] border border-line/25 bg-surface px-4 py-3 text-[13px] text-muted-text">
+            Desktop networking requires Electron. Run the LocalDrop desktop app to discover nearby devices, choose a save location, and transfer files on your Wi-Fi or hotspot.
+          </div>
+        </div>
+      )}
+
       <main className="flex-1">
         {activeTab === 'transfers' && <TransfersView />}
         {activeTab === 'devices' && <DevicesView />}
@@ -125,7 +148,7 @@ export function AppShell() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-ink px-5 py-2.5 text-[13px] font-normal text-white"
+          className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-ink px-5 py-2.5 text-[13px] font-normal text-on-ink"
         >
           {toastMessage}
         </div>

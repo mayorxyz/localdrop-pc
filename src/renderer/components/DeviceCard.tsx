@@ -46,7 +46,7 @@ export function DeviceCard() {
         <button
           type="button"
           onClick={() => void openFilePicker()}
-          className="flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-ink px-4 text-[14px] font-normal text-white transition-opacity duration-150 hover:opacity-85"
+          className="flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-ink px-4 text-[14px] font-normal text-on-ink transition-opacity duration-150 hover:opacity-85"
         >
           <FolderUp className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
           <span>Send files</span>

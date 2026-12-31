@@ -24,7 +24,7 @@ interface SpeedTooltipProps {
 function SpeedTooltip({ active, payload, label }: SpeedTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   return (
-    <div className="rounded-full bg-ink px-3 py-1 text-[12px] font-medium text-white tabular-nums">
+    <div className="rounded-full bg-ink px-3 py-1 text-[12px] font-medium text-on-ink tabular-nums">
       {payload[0].value.toFixed(1)} MB/s · {label?.slice(3)}
     </div>
   );
@@ -105,7 +105,7 @@ export function TransferCard() {
               onClick={retry}
               aria-label="Retry transfer"
               title="Retry"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-ink text-white transition-opacity duration-150 hover:opacity-85"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-ink text-on-ink transition-opacity duration-150 hover:opacity-85"
             >
               <RotateCcw className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
             </button>
@@ -187,12 +187,12 @@ export function TransferCard() {
             <YAxis domain={[0, 120]} hide />
             <Tooltip
               content={<SpeedTooltip />}
-              cursor={{ stroke: '#3A3A36', strokeWidth: 1, strokeDasharray: '3 3' }}
+              cursor={{ stroke: 'var(--color-line)', strokeWidth: 1, strokeDasharray: '3 3' }}
             />
             <Area
               type="monotone"
               dataKey="mbps"
-              stroke="#161616"
+              stroke="var(--color-ink)"
               strokeWidth={1.5}
               fill="#EFFF4F"
               fillOpacity={1}

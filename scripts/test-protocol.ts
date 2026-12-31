@@ -1,12 +1,13 @@
 /**
- * Cross-platform LocalDrop protocol, storage, security, duplicate, incomplete,
- * and concurrency tests.
+ * Cross-platform localdrop protocol, storage, security, duplicate,
+ * incomplete, QR pairing, concurrency, and UDP discovery tests.
  * Runs in pure Node.js (Windows, macOS, Linux) with zero Electron binary required.
  *
  * Usage: npm test  (runs: tsx scripts/test-protocol.ts)
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -25,14 +26,37 @@ import {
 } from '../src/main/storage';
 import { sanitizeRelativePath } from '../src/shared/format';
 import {
+  APP_ID,
+  DEVICE_NAME_MAX_LENGTH,
+  DISCOVERY_PORT,
   LARGE_FILE_THRESHOLD_BYTES,
+  PROTOCOL_VERSION,
+  SettingsSchema,
   type DuplicatePolicy,
   type IncomingRequest,
+  type PeerDevice,
   type TransferProgressEvent,
 } from '../src/shared/protocol';
 
 function sha256(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function getJson(url: string): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          status: res.statusCode ?? 0,
+          json: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+        });
+      });
+    });
+    req.on('error', reject);
+  });
 }
 
 function postJson(
@@ -47,7 +71,7 @@ function postJson(
       {
         hostname: u.hostname,
         port: u.port,
-        path: u.pathname,
+        path: `${u.pathname}${u.search}`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -73,7 +97,7 @@ function postJson(
   });
 }
 
-function putRaw(
+function postRaw(
   url: string,
   buf: Buffer,
   headers: Record<string, string> = {}
@@ -84,8 +108,8 @@ function putRaw(
       {
         hostname: u.hostname,
         port: u.port,
-        path: u.pathname,
-        method: 'PUT',
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
         headers: { 'Content-Length': buf.length, ...headers },
       },
       (res) => {
@@ -106,7 +130,7 @@ function putRaw(
   });
 }
 
-function putTruncated(
+function postTruncated(
   url: string,
   partialBuf: Buffer,
   declaredTotalLength: number,
@@ -117,8 +141,8 @@ function putTruncated(
     const req = http.request({
       hostname: u.hostname,
       port: u.port,
-      path: u.pathname,
-      method: 'PUT',
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
       headers: { 'Content-Length': declaredTotalLength, ...headers },
     });
     req.on('error', () => resolve());
@@ -127,6 +151,18 @@ function putTruncated(
       req.destroy();
       resolve();
     }, 60);
+  });
+}
+
+function findUnusedLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
   });
 }
 
@@ -158,6 +194,8 @@ async function main(): Promise<void> {
     } = () => ({ accepted: true });
 
     let serverEventListener: ((ev: TransferProgressEvent) => void) | null = null;
+    const helloPeers: PeerDevice[] = [];
+    let boundPort = 0;
 
     const server = new LocalDropServer({
       getIdentity: () => ({
@@ -165,7 +203,7 @@ async function main(): Promise<void> {
         name: 'Receiver PC',
         type: 'desktop',
         os: 'CI',
-        port: 0,
+        port: boundPort,
       }),
       getSettings: () => ({
         ...store.getSettings(),
@@ -180,6 +218,9 @@ async function main(): Promise<void> {
           server.resolveIncomingDecision(req.id, result.accepted, result.decisions);
         }, 5);
       },
+      onPeerHello: (peer) => {
+        helloPeers.push(peer);
+      },
       onTransferEvent: (ev) => {
         serverEventListener?.(ev);
       },
@@ -188,8 +229,9 @@ async function main(): Promise<void> {
     const started = await server.start(0);
     const rawServer = (server as unknown as { server: http.Server }).server;
     const addr = rawServer.address();
-    const port = typeof addr === 'object' && addr ? addr.port : 0;
-    assert.ok(started.listening && port > 0);
+    boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+    assert.ok(started.listening && boundPort > 0);
+    const port = boundPort;
 
     const client = new LocalDropClient();
     const localSender = {
@@ -198,10 +240,53 @@ async function main(): Promise<void> {
       type: 'desktop' as const,
       os: 'CI',
       ip: '127.0.0.1',
-      port: 53318,
+      ips: ['127.0.0.1'],
+      port: 45455,
       subnet: '255.0.0.0',
       online: true,
     };
+
+    // 3. GET /info returns exact localdrop discovery JSON
+    const infoRes = await getJson(`http://127.0.0.1:${port}/info`);
+    assert.equal(infoRes.status, 200);
+    assert.deepEqual(infoRes.json, {
+      app: APP_ID,
+      v: PROTOCOL_VERSION,
+      id: 'receiver-ci-01',
+      name: 'Receiver PC',
+      type: 'pc',
+      port,
+    });
+    console.log('PASS 3: GET /info returns exact localdrop discovery JSON');
+
+    // 4. QR fallback: connectByQr tries multiple IPs via GET /info, then sends POST /hello
+    const deadPort = await findUnusedLocalPort();
+    assert.ok(deadPort > 0);
+    const qrPayload = JSON.stringify({
+      app: APP_ID,
+      ips: ['192.0.2.1', '127.0.0.1'], // 192.0.2.1 is TEST-NET-1 (unreachable), fallback to loopback
+      port,
+      id: 'receiver-ci-01',
+      name: 'Receiver PC',
+    });
+    const qrPeer = await client.connectByQr(qrPayload, localSender);
+    assert.equal(qrPeer.id, 'receiver-ci-01');
+    assert.equal(qrPeer.ip, '127.0.0.1');
+    assert.equal(qrPeer.port, port);
+    assert.equal(qrPeer.source, 'qr');
+    assert.equal(helloPeers.length, 1, 'POST /hello must notify receiver');
+    assert.equal(helloPeers[0].id, 'sender-ci-01');
+    assert.equal(helloPeers[0].name, 'Sender PC');
+    assert.equal(helloPeers[0].source, 'qr');
+    await assert.rejects(
+      () => client.connectByQr(JSON.stringify({ app: 'other', ips: ['127.0.0.1'], port, id: 'x', name: 'X' }), localSender),
+      /not a valid localdrop/
+    );
+    await assert.rejects(
+      () => client.connectByQr(JSON.stringify({ app: APP_ID, ips: ['127.0.0.1'], port, id: localSender.id, name: 'Self' }), localSender),
+      /belongs to this device/
+    );
+    console.log('PASS 4: QR fallback (multi-IP GET /info + POST /hello mutual pairing) verified');
 
     const sendWithPromise = async (input: {
       filePaths: string[];
@@ -245,7 +330,7 @@ async function main(): Promise<void> {
       return { sessionId, clientEvents, serverEvents };
     };
 
-    // 3. Preflight + identical file auto-skip ("Already exists", only hashes when name & size match)
+    // 5. Preflight + identical file auto-skip ("Already exists", only hashes when name & size match)
     const dupSrcDir = path.join(tmpRoot, 'dup-src');
     await fs.promises.mkdir(dupSrcDir, { recursive: true });
     const identicalBuf = Buffer.from('EXACT_SAME_CONTENT_1234567890');
@@ -256,11 +341,11 @@ async function main(): Promise<void> {
     await fs.promises.writeFile(path.join(downloadDir, 'same.txt'), identicalBuf);
     await fs.promises.writeFile(path.join(downloadDir, 'other.txt'), 'TINY');
 
-    const preflightRes = await postJson(`http://127.0.0.1:${port}/transfer/preflight`, {
+    const preflightRes = await postJson(`http://127.0.0.1:${port}/preflight`, {
       files: [
-        { id: 'f-same', name: 'same.txt', size: identicalBuf.length },
-        { id: 'f-other', name: 'other.txt', size: Buffer.byteLength('DIFFERENT_SIZE_CONTENT_XYZ') },
-        { id: 'f-new', name: 'new.txt', size: 10 },
+        { fileId: 'f-same', name: 'same.txt', size: identicalBuf.length },
+        { fileId: 'f-other', name: 'other.txt', size: Buffer.byteLength('DIFFERENT_SIZE_CONTENT_XYZ') },
+        { fileId: 'f-new', name: 'new.txt', size: 10 },
       ],
     });
     assert.equal(preflightRes.status, 200);
@@ -286,16 +371,15 @@ async function main(): Promise<void> {
         (e) => e.type === 'completed' && e.statusNote === 'Already exists'
       )
     );
-    console.log('PASS 3: Preflight matches name+size only; identical file auto-skipped as Already exists');
+    console.log('PASS 5: Preflight matches name+size only; identical file auto-skipped as Already exists');
 
-    // 4. Duplicate choices on single files: Keep both (default), Skip, Replace
+    // 6. Duplicate choices on single files: Keep both (default), Skip, Replace
     const singleSrc = path.join(dupSrcDir, 'report.txt');
     const v1 = Buffer.from('REPORT_VERSION_1');
     const v2 = Buffer.from('REPORT_VERSION_2'); // same size, different content
     await fs.promises.writeFile(path.join(downloadDir, 'report.txt'), v1);
     await fs.promises.writeFile(singleSrc, v2);
 
-    // Default (no decisions map) => Keep both -> report (1).txt
     incomingHandler = (req) => {
       seenIncoming.push(req);
       return { accepted: true };
@@ -308,7 +392,6 @@ async function main(): Promise<void> {
       'REPORT_VERSION_2'
     );
 
-    // Skip => existing untouched, no report (2).txt created
     incomingHandler = (req) => ({
       accepted: true,
       decisions: { [req.files[0].id]: 'skip' },
@@ -317,16 +400,15 @@ async function main(): Promise<void> {
     assert.equal(await fs.promises.readFile(path.join(downloadDir, 'report.txt'), 'utf8'), 'REPORT_VERSION_1');
     assert.equal(fs.existsSync(path.join(downloadDir, 'report (2).txt')), false);
 
-    // Replace => verified replace updates report.txt
     incomingHandler = (req) => ({
       accepted: true,
       decisions: { [req.files[0].id]: 'replace' },
     });
     await sendWithPromise({ filePaths: [singleSrc] });
     assert.equal(await fs.promises.readFile(path.join(downloadDir, 'report.txt'), 'utf8'), 'REPORT_VERSION_2');
-    console.log('PASS 4: Duplicate choices Keep both (default), Skip, and Replace verified');
+    console.log('PASS 6: Duplicate choices Keep both (default), Skip, and Replace verified');
 
-    // 5. Folder merge: preserves nested tree, keeps unrelated file untouched, applies per-file policies
+    // 7. Folder merge: preserves nested tree, keeps unrelated file untouched, applies per-file policies
     const srcFolder = path.join(tmpRoot, 'Project');
     await fs.promises.mkdir(path.join(srcFolder, 'assets', 'img'), { recursive: true });
     await fs.promises.mkdir(path.join(srcFolder, 'docs'), { recursive: true });
@@ -383,34 +465,30 @@ async function main(): Promise<void> {
     const sameDup = seenIncoming.at(-1)?.duplicates?.find((d) => d.existingName === 'config.json');
     assert.equal(sameDup?.identical, true, 'Identical file inside folder must be flagged identical');
     assert.ok(folderRun.clientEvents.some((e) => e.type === 'completed' && e.folderName === 'Project'));
-    console.log('PASS 5: Folder merge preserves unrelated files, applies per-file policies, verifies SHA-256');
+    console.log('PASS 7: Folder merge preserves unrelated files, applies per-file policies, verifies SHA-256');
 
-    // 6. Traversal confinement inside merged folder root + Windows reserved names
+    // 8. Traversal confinement inside merged folder root + Windows reserved names
     incomingHandler = () => ({ accepted: true });
-    const evilReq = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'evil-sender-01',
-      senderName: 'Evil',
-      senderType: 'desktop',
+    const evilReq = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'evil-sender-01',
+      name: 'Evil',
+      type: 'pc',
       folderName: 'SafeBox',
       files: [
         {
-          id: 'evil-file-01',
+          fileId: 'evil-file-01',
           name: 'escape.txt',
           size: 5,
-          mime: 'text/plain',
-          category: 'documents',
           relativePath: '../../escape.txt',
         },
       ],
-      totalBytes: 5,
     });
     assert.equal(evilReq.status, 200);
-    const evilPut = await putRaw(
-      `http://127.0.0.1:${port}/transfer/${String(evilReq.json.sessionId)}/evil-file-01`,
-      Buffer.from('hello'),
-      { Authorization: `Bearer ${String(evilReq.json.token)}` }
+    const evilUpload = await postRaw(
+      `http://127.0.0.1:${port}/upload?token=${encodeURIComponent(String(evilReq.json.token))}&fileId=evil-file-01`,
+      Buffer.from('hello')
     );
-    assert.equal(evilPut.status, 200);
+    assert.equal(evilUpload.status, 200);
     assert.equal(fs.existsSync(path.join(tmpRoot, 'escape.txt')), false);
     assert.equal(fs.existsSync(path.join(downloadDir, 'escape.txt')), false);
     assert.equal(fs.existsSync(path.join(downloadDir, 'SafeBox', 'escape.txt')), true);
@@ -424,9 +502,9 @@ async function main(): Promise<void> {
     );
     await reserved.handle.close();
     assert.equal(fs.existsSync(path.join(box2.folderPath, 'temp', '_CON', 'bad.txt')), true);
-    console.log('PASS 6: Traversal confined inside folder root & reserved names sanitized');
+    console.log('PASS 8: Traversal confined inside folder root & reserved names sanitized');
 
-    // 7. Failed replace & wrong checksum leave existing file untouched and keep .part
+    // 9. Failed replace & wrong checksum leave existing file untouched and keep .part
     const protectedPath = path.join(downloadDir, 'important.bin');
     const oldData = Buffer.from('OLD_SAFE_DATA_KEEP_UNTOUCHED');
     await fs.promises.writeFile(protectedPath, oldData);
@@ -439,61 +517,53 @@ async function main(): Promise<void> {
       accepted: true,
       decisions: { 'rep-1': 'replace' },
     });
-    const repReq = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-rep-01',
-      senderName: 'Sender',
-      senderType: 'desktop',
+    const repReq = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'sender-rep-01',
+      name: 'Sender',
+      type: 'pc',
       files: [
         {
-          id: 'rep-1',
+          fileId: 'rep-1',
           name: 'important.bin',
           size: newData.length,
-          mime: 'application/octet-stream',
-          category: 'other',
           mtimeMs: 1700000000000,
         },
       ],
-      totalBytes: newData.length,
     });
     assert.equal(repReq.status, 200);
-    const repPut = await putRaw(
-      `http://127.0.0.1:${port}/transfer/${String(repReq.json.sessionId)}/rep-1`,
+    const repTok = String(repReq.json.token);
+    const repUpload = await postRaw(
+      `http://127.0.0.1:${port}/upload?token=${encodeURIComponent(repTok)}&fileId=rep-1`,
       newData,
-      {
-        Authorization: `Bearer ${String(repReq.json.token)}`,
-        'X-LocalDrop-Defer-Commit': '1',
-      }
+      { 'X-localdrop-Defer-Commit': '1' }
     );
-    assert.equal(repPut.status, 200);
-    assert.equal(repPut.json?.pendingCommit, true);
+    assert.equal(repUpload.status, 200);
+    assert.equal(repUpload.json?.pendingCommit, true);
     const partOfProtected = getPartPath(protectedPath);
     assert.equal(fs.existsSync(partOfProtected), true, '.part must exist before commit');
     assert.deepEqual(await fs.promises.readFile(protectedPath), oldData, 'Old file must stay untouched before commit');
 
     const badCommit = await postJson(
-      `http://127.0.0.1:${port}/transfer/${String(repReq.json.sessionId)}/rep-1/commit`,
-      { sha256: wrongHash },
-      { Authorization: `Bearer ${String(repReq.json.token)}` }
+      `http://127.0.0.1:${port}/commit?token=${encodeURIComponent(repTok)}&fileId=rep-1`,
+      { sha256: wrongHash }
     );
     assert.equal(badCommit.status, 422, 'Mismatched SHA-256 commit must return 422');
     assert.deepEqual(await fs.promises.readFile(protectedPath), oldData, 'Old file must stay untouched after failed commit');
     assert.equal(fs.existsSync(partOfProtected), true, '.part must remain after failed commit');
-    assert.ok(
-      badReplaceEvents.some((e) => e.type === 'incomplete' && e.hasIncompletePart === true),
-      'Server must emit incomplete event on failed commit'
-    );
+    const incompleteEv = badReplaceEvents.find((e) => e.type === 'incomplete' && e.hasIncompletePart === true);
+    assert.ok(incompleteEv, 'Server must emit incomplete event on failed commit');
     serverEventListener = null;
-    console.log('PASS 7: Failed replace / bad SHA-256 leaves old file untouched & retains .part');
+    console.log('PASS 9: Failed replace / bad SHA-256 leaves old file untouched & retains .part');
 
-    // 8. Remove incomplete deletes ONLY .part + .part.json (never final or unrelated files)
-    const removed = await server.removeIncomplete(String(repReq.json.sessionId));
+    // 10. Remove incomplete deletes ONLY .part + .part.json (never final or unrelated files)
+    const removed = await server.removeIncomplete(incompleteEv.sessionId);
     assert.equal(removed.removedCount, 1);
     assert.equal(fs.existsSync(partOfProtected), false, '.part must be removed');
     assert.equal(fs.existsSync(getPartMetaPath(partOfProtected)), false, '.part.json must be removed');
     assert.deepEqual(await fs.promises.readFile(protectedPath), oldData, 'Existing final file must NOT be deleted');
-    console.log('PASS 8: Remove incomplete deletes only .part and .part.json');
+    console.log('PASS 10: Remove incomplete deletes only .part and .part.json');
 
-    // 9. Incomplete .part resume (matching name/size/mtimeMs resumes; changed mtimeMs restarts from 0)
+    // 11. Incomplete .part resume (matching name/size/mtimeMs resumes; changed mtimeMs restarts from 0)
     const resumePayload = crypto.randomBytes(96 * 1024);
     const resumeName = 'resumable.bin';
     const resumeFinal = path.join(downloadDir, resumeName);
@@ -502,31 +572,18 @@ async function main(): Promise<void> {
     const mtimeA = 1710000000000;
 
     incomingHandler = () => ({ accepted: true });
-    const truncReq = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-res-01',
-      senderName: 'Sender',
-      senderType: 'desktop',
-      files: [
-        {
-          id: 'res-1',
-          name: resumeName,
-          size: resumePayload.length,
-          mime: 'application/octet-stream',
-          category: 'other',
-          mtimeMs: mtimeA,
-        },
-      ],
-      totalBytes: resumePayload.length,
+    const truncReq = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'sender-res-01',
+      name: 'Sender',
+      type: 'pc',
+      files: [{ fileId: 'res-1', name: resumeName, size: resumePayload.length, mtimeMs: mtimeA }],
     });
     assert.equal(truncReq.status, 200);
-    await putTruncated(
-      `http://127.0.0.1:${port}/transfer/${String(truncReq.json.sessionId)}/res-1`,
+    await postTruncated(
+      `http://127.0.0.1:${port}/upload?token=${encodeURIComponent(String(truncReq.json.token))}&fileId=res-1`,
       resumePayload.subarray(0, partialLen),
       resumePayload.length,
-      {
-        Authorization: `Bearer ${String(truncReq.json.token)}`,
-        'X-LocalDrop-Defer-Commit': '1',
-      }
+      { 'X-localdrop-Defer-Commit': '1' }
     );
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(fs.existsSync(resumeFinal), false, 'Truncated transfer must not create final file');
@@ -535,40 +592,28 @@ async function main(): Promise<void> {
     assert.equal(fs.existsSync(`${resumeFinal}${PART_SUFFIX}`), true);
     assert.equal(fs.existsSync(`${resumeFinal}${PART_SUFFIX}.json`) || fs.existsSync(`${resumePart}${PART_META_SUFFIX}`), true);
 
-    // Retry with SAME name + size + mtimeMs => resumes from partialLen!
-    const retryMatch = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-res-01',
-      senderName: 'Sender',
-      senderType: 'desktop',
-      files: [
-        {
-          id: 'res-1',
-          name: resumeName,
-          size: resumePayload.length,
-          mime: 'application/octet-stream',
-          category: 'other',
-          mtimeMs: mtimeA,
-        },
-      ],
-      totalBytes: resumePayload.length,
+    const retryMatch = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'sender-res-01',
+      name: 'Sender',
+      type: 'pc',
+      files: [{ fileId: 'res-1', name: resumeName, size: resumePayload.length, mtimeMs: mtimeA }],
     });
     const resumeOffsets = retryMatch.json.resumeOffsets as Record<string, number> | undefined;
     assert.equal(resumeOffsets?.['res-1'], partialLen, 'Matching name/size/mtimeMs must resume from .part size');
 
-    const resumePut = await putRaw(
-      `http://127.0.0.1:${port}/transfer/${String(retryMatch.json.sessionId)}/res-1`,
+    const retryTok = String(retryMatch.json.token);
+    const resumeUpload = await postRaw(
+      `http://127.0.0.1:${port}/upload?token=${encodeURIComponent(retryTok)}&fileId=res-1`,
       resumePayload.subarray(partialLen),
       {
-        Authorization: `Bearer ${String(retryMatch.json.token)}`,
         'Content-Range': `bytes ${partialLen}-${resumePayload.length - 1}/${resumePayload.length}`,
-        'X-LocalDrop-Defer-Commit': '1',
+        'X-localdrop-Defer-Commit': '1',
       }
     );
-    assert.equal(resumePut.status, 200);
+    assert.equal(resumeUpload.status, 200);
     const resumeCommit = await postJson(
-      `http://127.0.0.1:${port}/transfer/${String(retryMatch.json.sessionId)}/res-1/commit`,
-      { sha256: sha256(resumePayload) },
-      { Authorization: `Bearer ${String(retryMatch.json.token)}` }
+      `http://127.0.0.1:${port}/commit?token=${encodeURIComponent(retryTok)}&fileId=res-1`,
+      { sha256: sha256(resumePayload) }
     );
     assert.equal(resumeCommit.status, 200);
     assert.equal(sha256(await fs.promises.readFile(resumeFinal)), sha256(resumePayload));
@@ -583,61 +628,62 @@ async function main(): Promise<void> {
       getPartMetaPath(restartPart),
       JSON.stringify({ sourceName: restartName, size: resumePayload.length, mtimeMs: mtimeA })
     );
-    const retryChangedMtime = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-res-02',
-      senderName: 'Sender',
-      senderType: 'desktop',
-      files: [
-        {
-          id: 'res-2',
-          name: restartName,
-          size: resumePayload.length,
-          mime: 'application/octet-stream',
-          category: 'other',
-          mtimeMs: mtimeA + 5000, // modified!
-        },
-      ],
-      totalBytes: resumePayload.length,
+    const retryChangedMtime = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'sender-res-02',
+      name: 'Sender',
+      type: 'pc',
+      files: [{ fileId: 'res-2', name: restartName, size: resumePayload.length, mtimeMs: mtimeA + 5000 }],
     });
     const changedOffsets = retryChangedMtime.json.resumeOffsets as Record<string, number> | undefined;
     assert.equal(changedOffsets?.['res-2'], undefined, 'Changed mtimeMs must NOT resume .part');
-    console.log('PASS 9: .part resume works on matching name/size/mtimeMs and restarts on mtime change');
+    console.log('PASS 11: .part resume works on matching name/size/mtimeMs and restarts on mtime change');
 
-    // 10. Decline (403), invalid Bearer token (401), valid cancel (200)
+    // 12. Minimal localdrop peer flow: exact { id, name, files:[{fileId,name,size}] }, token upload, 403 decline, 401 bad token, cancel
     incomingHandler = () => ({ accepted: false });
-    const decl = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-dec-01',
-      senderName: 'S2',
-      senderType: 'desktop',
-      files: [{ id: 'file-dec-01', name: 'a.txt', size: 4, mime: 'text/plain', category: 'documents' }],
-      totalBytes: 4,
+    const decl = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'mobile-min-01',
+      name: 'Pixel',
+      files: [{ fileId: 'file-dec-01', name: 'a.txt', size: 4 }],
     });
     assert.equal(decl.status, 403);
 
     incomingHandler = () => ({ accepted: true });
-    const sess = await postJson(`http://127.0.0.1:${port}/transfer/request`, {
-      senderId: 'sender-tok-01',
-      senderName: 'S3',
-      senderType: 'desktop',
-      files: [{ id: 'file-tok-01', name: 'b.txt', size: 4, mime: 'text/plain', category: 'documents' }],
-      totalBytes: 4,
+    const minReq = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'mobile-min-02',
+      name: 'Phone',
+      files: [{ fileId: 'file-min-01', name: 'hello.txt', size: 5 }],
     });
-    assert.equal(sess.status, 200);
-    const badTok = await putRaw(
-      `http://127.0.0.1:${port}/transfer/${String(sess.json.sessionId)}/file-tok-01`,
-      Buffer.from('test'),
-      { Authorization: 'Bearer wrong-token-0000000000000000' }
+    assert.equal(minReq.status, 200);
+    assert.equal(typeof minReq.json.token, 'string');
+    const minTok = String(minReq.json.token);
+
+    const badTok = await postRaw(
+      `http://127.0.0.1:${port}/upload?token=wrong-token-0000000000000000&fileId=file-min-01`,
+      Buffer.from('hello')
     );
     assert.equal(badTok.status, 401);
+
+    const minUpload = await postRaw(
+      `http://127.0.0.1:${port}/upload?token=${encodeURIComponent(minTok)}&fileId=file-min-01`,
+      Buffer.from('hello')
+    );
+    assert.equal(minUpload.status, 200);
+    assert.equal(await fs.promises.readFile(path.join(downloadDir, 'hello.txt'), 'utf8'), 'hello');
+
+    const sessCancel = await postJson(`http://127.0.0.1:${port}/request`, {
+      id: 'mobile-min-03',
+      name: 'Phone',
+      files: [{ fileId: 'file-can-01', name: 'cancel.txt', size: 100 }],
+    });
+    assert.equal(sessCancel.status, 200);
     const cancelRes = await postJson(
-      `http://127.0.0.1:${port}/transfer/${String(sess.json.sessionId)}/cancel`,
-      {},
-      { Authorization: `Bearer ${String(sess.json.token)}` }
+      `http://127.0.0.1:${port}/cancel?token=${encodeURIComponent(String(sessCancel.json.token))}`,
+      {}
     );
     assert.equal(cancelRes.status, 200);
-    console.log('PASS 10: Decline (403), invalid token (401), valid cancel (200) verified');
+    console.log('PASS 12: Minimal localdrop flow (exact POST /request, POST /upload?token=&fileId=, 403/401/cancel) verified');
 
-    // 11. Adaptive concurrency: mixed batch (small parallel, large strictly 1 at a time)
+    // 13. Adaptive concurrency: mixed batch (small parallel, large strictly 1 at a time)
     const mixedDir = path.join(tmpRoot, 'mixed');
     await fs.promises.mkdir(mixedDir, { recursive: true });
     const bigSize = LARGE_FILE_THRESHOLD_BYTES + 1024 * 1024;
@@ -687,20 +733,17 @@ async function main(): Promise<void> {
 
     await sendWithPromise({ filePaths: [...largePaths, ...smallPaths] });
     assert.equal(maxLargeInFlight, 1, 'Large files must transfer strictly one at a time');
-    console.log('PASS 11: Mixed batch concurrency verified (maxLargeInFlight=1)');
+    console.log('PASS 13: Mixed batch concurrency verified (maxLargeInFlight=1)');
 
     client.close();
     await server.stop();
 
-    // 12. UDP discovery self-ignore (+ peer appear / silence drop when OS permits loopback multicast)
-    const testDiscPort = 54329;
-    let peersA: Array<{ id: string; online?: boolean }> = [];
-    let peersB: Array<{ id: string; online?: boolean }> = [];
-    const loopbackIfaces = [
-      { name: 'lo', address: '127.0.0.1', netmask: '255.0.0.0', broadcast: '127.255.255.255' },
-    ];
+    // 14. UDP discovery (exact localdrop JSON, self-ignore, direct reply has reply:true, no reply loop, 6s-style REMOVAL, EADDRINUSE error)
+    assert.equal(DISCOVERY_PORT, 45454);
+    const testDiscPort = 46454;
+    let peersA: PeerDevice[] = [];
     const discA = new LocalDropDiscovery({
-      getIdentity: () => ({ id: 'disc-device-a', name: 'Device A', type: 'desktop', port: 53318 }),
+      getIdentity: () => ({ id: 'disc-pc-a', name: 'PC A', type: 'desktop', port: 45455 }),
       onDevicesUpdated: (d) => {
         peersA = d;
       },
@@ -708,39 +751,151 @@ async function main(): Promise<void> {
       announceIntervalMs: 5000,
       deviceTimeoutMs: 700,
       includeLoopbackForTests: true,
-      getInterfaces: () => loopbackIfaces,
+      getInterfaces: () => [
+        { name: 'lo', address: '127.0.0.1', netmask: '255.0.0.0', broadcast: '127.255.255.255' },
+      ],
     });
-    const discB = new LocalDropDiscovery({
-      getIdentity: () => ({ id: 'disc-device-b', name: 'Device B', type: 'laptop', port: 53318 }),
-      onDevicesUpdated: (d) => {
-        peersB = d;
-      },
-      discoveryPort: testDiscPort,
-      announceIntervalMs: 5000,
-      deviceTimeoutMs: 700,
-      includeLoopbackForTests: true,
-      getInterfaces: () => loopbackIfaces,
+    await discA.start();
+
+    const probe = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => probe.bind(0, '127.0.0.1', () => resolve()));
+    const receivedReplies: Array<Record<string, unknown>> = [];
+    probe.on('message', (msg) => {
+      receivedReplies.push(JSON.parse(msg.toString('utf8')) as Record<string, unknown>);
     });
 
-    await discA.start();
-    await discB.start();
-    await new Promise((r) => setTimeout(r, 250));
-    const aSeesB = peersA.some((p) => p.id === 'disc-device-b');
-    const bSeesA = peersB.some((p) => p.id === 'disc-device-a');
-    assert.equal(peersA.some((p) => p.id === 'disc-device-a'), false, 'A must ignore itself');
-    assert.equal(peersB.some((p) => p.id === 'disc-device-b'), false, 'B must ignore itself');
-    await discB.stop();
-    if (aSeesB && bSeesA) {
-      await new Promise((r) => setTimeout(r, 1100));
-      const silentPeer = peersA.find((p) => p.id === 'disc-device-b');
-      assert.equal(silentPeer?.online, false, 'Silent peer B must be marked offline after timeout');
-      console.log('PASS 12: UDP discovery self-ignore, mutual appear, and offline timeout verified');
-    } else {
-      console.log(
-        'PASS 12 (partial): Self-ignore verified; loopback multicast/broadcast blocked by OS firewall in CI'
-      );
-    }
+    // Self-packet must be ignored and trigger zero replies
+    const selfPacket = Buffer.from(
+      JSON.stringify({ app: APP_ID, v: PROTOCOL_VERSION, id: 'disc-pc-a', name: 'PC A', type: 'pc', port: 45455 })
+    );
+    probe.send(selfPacket, 0, selfPacket.length, testDiscPort, '127.0.0.1');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(peersA.some((p) => p.id === 'disc-pc-a'), false, 'Self-packet must be ignored');
+    assert.equal(receivedReplies.length, 0, 'Self-packet must not receive a reply');
+
+    // Mobile announcement must appear immediately AND trigger a single reply with "reply": true
+    const mobileAnnounce = Buffer.from(
+      JSON.stringify({ app: APP_ID, v: PROTOCOL_VERSION, id: 'disc-mobile-b', name: 'Phone B', type: 'mobile', port: 45455 })
+    );
+    probe.send(mobileAnnounce, 0, mobileAnnounce.length, testDiscPort, '127.0.0.1');
+    await new Promise((r) => setTimeout(r, 150));
+    const discoveredMobile = peersA.find((p) => p.id === 'disc-mobile-b');
+    assert.ok(discoveredMobile, 'Mobile peer must appear immediately');
+    assert.equal(discoveredMobile.ip, '127.0.0.1', 'Peer IP must come from UDP packet source');
+    assert.equal(discoveredMobile.type, 'phone');
+    assert.equal(receivedReplies.length, 1, 'Discovery packet must trigger exactly 1 direct reply');
+    assert.deepEqual(receivedReplies[0], {
+      app: APP_ID,
+      v: PROTOCOL_VERSION,
+      id: 'disc-pc-a',
+      name: 'PC A',
+      type: 'pc',
+      port: 45455,
+      reply: true,
+    });
+
+    // Reply packet ("reply": true) must NEVER be answered (no ping-pong loop)
+    const mobileReply = Buffer.from(
+      JSON.stringify({
+        app: APP_ID,
+        v: PROTOCOL_VERSION,
+        id: 'disc-mobile-b',
+        name: 'Phone B',
+        type: 'mobile',
+        port: 45455,
+        reply: true,
+      })
+    );
+    probe.send(mobileReply, 0, mobileReply.length, testDiscPort, '127.0.0.1');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(receivedReplies.length, 1, 'Reply packet must NEVER be answered');
+
+    // Silent peer must be REMOVED (not just marked offline) after timeout
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(
+      peersA.some((p) => p.id === 'disc-mobile-b'),
+      false,
+      'Silent peer must be removed after timeout'
+    );
+
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
     await discA.stop();
+
+    // EADDRINUSE must report a clear discovery error
+    const errPort = 46455;
+    const blocker = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+    await new Promise<void>((resolve) => blocker.bind(errPort, '0.0.0.0', () => resolve()));
+    let capturedErr: string | undefined;
+    const discFail = new LocalDropDiscovery({
+      getIdentity: () => ({ id: 'disc-err', name: 'Err PC', type: 'desktop', port: 45455 }),
+      onDevicesUpdated: () => {},
+      onStatusChange: (s) => {
+        if (s.error) capturedErr = s.error;
+      },
+      discoveryPort: errPort,
+      includeLoopbackForTests: true,
+    });
+    await assert.rejects(() => discFail.start(), /already in use/i);
+    assert.ok(capturedErr && /46455/.test(capturedErr), 'DiscoveryStatus must include clear EADDRINUSE error');
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+
+    console.log('PASS 14: UDP discovery (exact JSON, self-ignore, reply:true no-loop, silent removal, EADDRINUSE error) verified');
+
+    // 15. Save location (create/reuse Downloads/LocalDrop, fallback on unavailable) & Device name (non-empty, max 32)
+    const prefsUserData = path.join(tmpRoot, 'prefs-userdata');
+    const defaultLocalDropDir = path.join(tmpRoot, 'Downloads', 'LocalDrop');
+    const customDir = path.join(tmpRoot, 'CustomDest');
+    await fs.promises.mkdir(prefsUserData, { recursive: true });
+    await fs.promises.mkdir(customDir, { recursive: true });
+
+    // First launch creates Downloads/LocalDrop automatically
+    const firstStore = new MainStateStore(prefsUserData, defaultLocalDropDir);
+    assert.equal(fs.existsSync(defaultLocalDropDir), true, 'First launch must create Downloads/LocalDrop');
+    assert.equal(firstStore.getSettings().downloadDir, defaultLocalDropDir);
+    assert.ok(firstStore.getSettings().deviceName.length >= 1 && firstStore.getSettings().deviceName.length <= DEVICE_NAME_MAX_LENGTH);
+
+    // Existing file in LocalDrop must survive reuse on relaunch
+    const sentinel = path.join(defaultLocalDropDir, 'keep-me.txt');
+    await fs.promises.writeFile(sentinel, 'KEEP');
+    const relaunchStore = new MainStateStore(prefsUserData, defaultLocalDropDir);
+    assert.equal(await fs.promises.readFile(sentinel, 'utf8'), 'KEEP');
+
+    // Changing Save location persists across restart and does not move old files
+    const oldFileInCustom = path.join(customDir, 'existing-custom.txt');
+    await fs.promises.writeFile(oldFileInCustom, 'STAY');
+    await relaunchStore.updateSettings({
+      ...relaunchStore.getSettings(),
+      deviceName: 'Studio Desktop',
+      downloadDir: customDir,
+    });
+    const afterRestart = new MainStateStore(prefsUserData, defaultLocalDropDir);
+    assert.equal(afterRestart.getSettings().downloadDir, customDir);
+    assert.equal(afterRestart.getSettings().deviceName, 'Studio Desktop');
+    assert.equal(fs.existsSync(sentinel), true, 'Changing save location must not move old files');
+
+    // Removing the chosen folder triggers fallback to Downloads/LocalDrop with a notice
+    await fs.promises.rm(customDir, { recursive: true, force: true });
+    const fallbackStore = new MainStateStore(prefsUserData, defaultLocalDropDir);
+    assert.equal(fallbackStore.getSettings().downloadDir, defaultLocalDropDir);
+    assert.ok(fallbackStore.getDownloadDirNotice()?.includes('unavailable'));
+
+    // Device name validation: non-empty & <= 32 chars
+    assert.equal(
+      SettingsSchema.safeParse({ ...fallbackStore.getSettings(), deviceName: '   ' }).success,
+      false,
+      'Empty device name must be rejected'
+    );
+    assert.equal(
+      SettingsSchema.safeParse({ ...fallbackStore.getSettings(), deviceName: 'A'.repeat(33) }).success,
+      false,
+      'Device name over 32 chars must be rejected'
+    );
+    assert.equal(
+      SettingsSchema.safeParse({ ...fallbackStore.getSettings(), deviceName: 'A'.repeat(32) }).success,
+      true,
+      '32-char device name must be accepted'
+    );
+    console.log('PASS 15: Default Downloads/LocalDrop creation/reuse, fallback notice, and 32-char device name validation verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

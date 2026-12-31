@@ -1,23 +1,18 @@
 import { z } from 'zod';
 
 /**
- * Shared LocalDrop LAN Protocol v1
- * Pure TypeScript + Zod. Zero Electron or DOM imports so Windows, macOS, Linux,
- * and Android clients share the exact same wire contract.
- *
- * Protocol note (folder transfer support):
- * - Optional `folderName` added to `TransferRequest` so a folder transfer is
- *   grouped cleanly as a single row on both sender and receiver while keeping
- *   existing single-file requests 100% backwards-compatible.
- * - Each file inside a folder carries `relativePath` (POSIX `/` separators,
- *   sanitized and checked against traversal on both sides).
+ * Shared localdrop LAN Protocol v1
+ * Pure TypeScript + Zod. Zero Electron or DOM imports so Windows PC and mobile
+ * (Android/iOS) clients share the exact same wire contract.
  */
 
+export const APP_ID = 'droplink';
 export const PROTOCOL_VERSION = 1;
 export const DISCOVERY_MULTICAST_GROUP = '224.0.0.167';
-export const DEFAULT_PORT = 53318;
-export const ANNOUNCE_INTERVAL_MS = 3_000;
-export const DEVICE_TIMEOUT_MS = 10_000;
+export const DISCOVERY_PORT = 45454;
+export const DEFAULT_PORT = 45455; // HTTP transfer server port
+export const ANNOUNCE_INTERVAL_MS = 2_000; // Broadcast every 2s
+export const DEVICE_TIMEOUT_MS = 6_000; // Remove after 6s of silence
 export const MAX_CONCURRENT_FILES = 6;
 export const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024; // 16 MB: files >= threshold send 1 at a time
 export const STREAM_BUFFER_BYTES = 1024 * 1024; // 1 MB stream buffer (benchmarked 256 KB–4 MB)
@@ -27,6 +22,17 @@ export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap for large folder
 
 export const DeviceTypeSchema = z.enum(['desktop', 'laptop', 'phone', 'tablet']);
 export type DeviceType = z.infer<typeof DeviceTypeSchema>;
+
+export const WireDeviceTypeSchema = z.enum(['pc', 'mobile']);
+export type WireDeviceType = z.infer<typeof WireDeviceTypeSchema>;
+
+export function toWireDeviceType(type: DeviceType): WireDeviceType {
+  return type === 'phone' || type === 'tablet' ? 'mobile' : 'pc';
+}
+
+export function fromWireDeviceType(wireType: WireDeviceType): DeviceType {
+  return wireType === 'mobile' ? 'phone' : 'desktop';
+}
 
 export const FileCategorySchema = z.enum(['video', 'images', 'documents', 'other']);
 export type FileCategory = z.infer<typeof FileCategorySchema>;
@@ -56,29 +62,37 @@ export const Ipv4Schema = z
   .trim()
   .regex(
     /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/,
-    'Enter a valid IPv4 address (for example 192.168.1.48).'
+    'Invalid IPv4 address.'
   );
 
+/**
+ * Exact UDP discovery & GET /info & POST /hello JSON contract:
+ * {"app":"droplink","v":1,"id":"<uuid>","name":"<device name>","type":"pc|mobile","port":45455}
+ * Optional "reply": true on direct unicast discovery replies (never answer a reply).
+ */
 export const DiscoveryPacketSchema = z.object({
+  app: z.literal(APP_ID),
+  v: z.literal(PROTOCOL_VERSION),
   id: SafeIdSchema,
   name: z.string().min(1).max(64),
-  type: DeviceTypeSchema,
+  type: WireDeviceTypeSchema,
   port: z.number().int().min(1024).max(65535),
-  version: z.literal(PROTOCOL_VERSION),
-  timestamp: z.number().int().nonnegative(),
+  reply: z.boolean().optional(),
 });
 export type DiscoveryPacket = z.infer<typeof DiscoveryPacketSchema>;
 
-export const InfoResponseSchema = z.object({
+/**
+ * QR code payload:
+ * {"app":"droplink","ips":[...],"port":45455,"id":"...","name":"..."}
+ */
+export const QrPayloadSchema = z.object({
+  app: z.literal(APP_ID),
+  ips: z.array(Ipv4Schema).min(1).max(32),
+  port: z.number().int().min(1024).max(65535),
   id: SafeIdSchema,
   name: z.string().min(1).max(64),
-  type: DeviceTypeSchema,
-  os: z.string().min(1).max(40),
-  version: z.literal(PROTOCOL_VERSION),
-  port: z.number().int().min(1024).max(65535),
-  accepting: z.boolean(),
 });
-export type InfoResponse = z.infer<typeof InfoResponseSchema>;
+export type QrPayload = z.infer<typeof QrPayloadSchema>;
 
 export const DuplicatePolicySchema = z.enum(['replace', 'skip', 'keep-both']);
 export type DuplicatePolicy = z.infer<typeof DuplicatePolicySchema>;
@@ -107,12 +121,53 @@ export const FileMetaSchema = z.object({
 });
 export type FileMeta = z.infer<typeof FileMetaSchema>;
 
+export const RequestFileItemSchema = z.object({
+  fileId: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid file identifier.'),
+  name: z.string().min(1).max(255),
+  size: z.number().int().nonnegative(),
+  mime: z.string().min(1).max(120).optional(),
+  category: FileCategorySchema.optional(),
+  sha256: z.string().length(64).optional(),
+  relativePath: z.string().max(512).optional(),
+  mtimeMs: z.number().int().nonnegative().optional(),
+});
+export type RequestFileItem = z.infer<typeof RequestFileItemSchema>;
+
+/**
+ * Exact POST /request body:
+ * { id, name, files: [{ fileId, name, size }] }
+ * Extra fields (type, folderName, per-file sha256/mtimeMs/relativePath) are optional
+ * so minimal localdrop peers and full folder/duplicate/resume transfers both work.
+ */
+export const TransferRequestSchema = z.object({
+  id: SafeIdSchema,
+  name: z.string().min(1).max(64),
+  type: WireDeviceTypeSchema.optional(),
+  folderName: z.string().min(1).max(200).optional(),
+  files: z.array(RequestFileItemSchema).min(1).max(5000),
+});
+export type TransferRequest = z.infer<typeof TransferRequestSchema>;
+
+export const TransferAcceptResponseSchema = z.object({
+  token: z.string().min(16).max(128),
+  accepted: z.boolean().optional(),
+  acceptedFileIds: z.array(z.string()).optional(),
+  skippedFileIds: z.array(z.string()).optional(),
+  alreadyExistsFileIds: z.array(z.string()).optional(),
+  resumeOffsets: z.record(z.string(), z.number().int().nonnegative()).optional(),
+});
+export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
+
 export const PreflightRequestSchema = z.object({
   folderName: z.string().min(1).max(200).optional(),
   files: z
     .array(
       z.object({
-        id: z
+        fileId: z
           .string()
           .min(1)
           .max(64)
@@ -137,33 +192,6 @@ export const CommitFileRequestSchema = z.object({
 });
 export type CommitFileRequest = z.infer<typeof CommitFileRequestSchema>;
 
-export const TransferRequestSchema = z.object({
-  senderId: SafeIdSchema,
-  senderName: z.string().min(1).max(64),
-  senderType: DeviceTypeSchema,
-  folderName: z.string().min(1).max(200).optional(),
-  files: z.array(FileMetaSchema).min(1).max(5000),
-  totalBytes: z.number().int().nonnegative(),
-});
-export type TransferRequest = z.infer<typeof TransferRequestSchema>;
-
-export const TransferAcceptResponseSchema = z.object({
-  accepted: z.literal(true),
-  sessionId: SafeIdSchema,
-  token: z.string().min(16).max(128),
-  acceptedFileIds: z.array(z.string()),
-  skippedFileIds: z.array(z.string()).optional(),
-  alreadyExistsFileIds: z.array(z.string()).optional(),
-  resumeOffsets: z.record(z.string(), z.number().int().nonnegative()).optional(),
-});
-export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
-
-export const TransferRejectResponseSchema = z.object({
-  accepted: z.literal(false),
-  reason: z.string().max(200),
-});
-export type TransferRejectResponse = z.infer<typeof TransferRejectResponseSchema>;
-
 export const PeerDeviceSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -173,20 +201,25 @@ export const PeerDeviceSchema = z.object({
   port: z.number().int(),
   online: z.boolean(),
   lastSeenMs: z.number().int(),
-  source: z.enum(['multicast', 'manual', 'qr']),
+  source: z.enum(['lan', 'qr']),
   version: z.number().int(),
 });
 export type PeerDevice = z.infer<typeof PeerDeviceSchema>;
 
-export const ManualIpInputSchema = z.object({
-  ip: Ipv4Schema,
-  port: z.number().int().min(1024).max(65535),
+export const QrConnectInputSchema = z.object({
+  raw: z.string().min(1).max(4096),
 });
 
+export const DEVICE_NAME_MAX_LENGTH = 32;
+
 export const SettingsSchema = z.object({
-  deviceName: z.string().trim().min(1, 'Device name is required.').max(48),
+  deviceName: z
+    .string()
+    .trim()
+    .min(1, 'Device name cannot be empty.')
+    .max(DEVICE_NAME_MAX_LENGTH, `Device name must be ${DEVICE_NAME_MAX_LENGTH} characters or fewer.`),
   deviceType: DeviceTypeSchema,
-  downloadDir: z.string().trim().min(1, 'Download folder is required.').max(260),
+  downloadDir: z.string().trim().min(1, 'Save location is required.').max(260),
   port: z.number().int().min(1024, 'Port must be between 1024 and 65535.').max(65535),
   maxConcurrentFiles: z.number().int().min(1).max(MAX_CONCURRENT_FILES),
   preserveFolders: z.boolean(),
@@ -200,9 +233,25 @@ export interface LocalDeviceIdentity {
   type: DeviceType;
   os: string;
   ip: string;
+  ips: string[];
   port: number;
   subnet: string;
   online: boolean;
+}
+
+export interface DiscoveryStatus {
+  active: boolean;
+  port: number;
+  multicastGroup: string;
+  interfaceCount: number;
+  error?: string;
+}
+
+export interface FirewallStatus {
+  platform: string;
+  supported: boolean;
+  allowed: boolean;
+  message: string;
 }
 
 export interface SpeedSample {
@@ -348,11 +397,14 @@ export interface AppBootstrap {
   localDevice: LocalDeviceIdentity;
   settings: AppSettings;
   serverStatus: { listening: boolean; port: number; error?: string };
+  discoveryStatus: DiscoveryStatus;
+  firewallStatus: FirewallStatus;
+  downloadDirNotice?: string;
 }
 
 export const IPC_CHANNELS = {
   bootstrap: 'localdrop:bootstrap',
-  probeDevice: 'localdrop:probe-device',
+  connectByQr: 'localdrop:connect-by-qr',
   rescanDiscovery: 'localdrop:rescan-discovery',
   pickFiles: 'localdrop:pick-files',
   pickFolder: 'localdrop:pick-folder',
@@ -363,10 +415,14 @@ export const IPC_CHANNELS = {
   removeIncomplete: 'localdrop:remove-incomplete',
   respondIncoming: 'localdrop:respond-incoming',
   updateSettings: 'localdrop:update-settings',
+  checkFirewall: 'localdrop:check-firewall',
+  allowFirewall: 'localdrop:allow-firewall',
   onDevicesUpdated: 'localdrop:event-devices-updated',
   onIncomingRequest: 'localdrop:event-incoming-request',
   onTransferEvent: 'localdrop:event-transfer',
   onServerStatus: 'localdrop:event-server-status',
+  onDiscoveryStatus: 'localdrop:event-discovery-status',
+  onSaveLocationNotice: 'localdrop:event-save-location-notice',
 } as const;
 
 /**
@@ -374,7 +430,7 @@ export const IPC_CHANNELS = {
  */
 export interface LocalDropBridge {
   bootstrap(): Promise<AppBootstrap>;
-  probeDevice(ip: string, port: number): Promise<PeerDevice>;
+  connectByQr(raw: string): Promise<PeerDevice>;
   rescanDiscovery(): Promise<void>;
   pickFiles(): Promise<PickedLocalFile[]>;
   pickFolder(): Promise<PickedFolderResult | null>;
@@ -390,10 +446,14 @@ export interface LocalDropBridge {
     decisions?: Record<string, DuplicatePolicy>
   ): Promise<void>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
+  checkFirewall(): Promise<FirewallStatus>;
+  allowFirewall(): Promise<FirewallStatus>;
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void;
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void;
   onTransferEvent(callback: (event: TransferProgressEvent) => void): () => void;
   onServerStatus(
     callback: (status: { listening: boolean; port: number; error?: string }) => void
   ): () => void;
+  onDiscoveryStatus(callback: (status: DiscoveryStatus) => void): () => void;
+  onSaveLocationNotice(callback: (payload: { downloadDir: string; notice: string }) => void): () => void;
 }

@@ -17,7 +17,7 @@ export function TopBar() {
 
   return (
     <header className="relative flex h-[76px] w-full shrink-0 items-center justify-between bg-topbar pl-0 pr-5 md:pr-8">
-      {/* Left sculpted light tab joined seamlessly to the #5F605C band by an inverted S-curve SVG */}
+      {/* Left sculpted tab joined seamlessly to the topbar band by an inverted S-curve SVG */}
       <div className="relative flex h-full shrink-0 items-end">
         <div className="flex h-[60px] items-center bg-bg pl-6 pr-5 md:pl-8 md:pr-6">
           <span className="whitespace-nowrap shrink-0 text-[22px] font-medium tracking-[-0.02em] text-ink">
@@ -34,7 +34,7 @@ export function TopBar() {
         >
           <path
             d="M0 0 C 26 0, 32 60, 68 60 L 0 60 Z"
-            fill="#E0E0D8"
+            style={{ fill: 'var(--color-bg)' }}
           />
         </svg>
       </div>
@@ -54,8 +54,8 @@ export function TopBar() {
               aria-current={isActive ? 'page' : undefined}
               className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-4 text-[14px] transition-colors duration-150 ${
                 isActive
-                  ? 'bg-white font-medium text-ink'
-                  : 'bg-surface font-normal text-ink hover:bg-white'
+                  ? 'bg-card font-medium text-ink'
+                  : 'bg-surface font-normal text-ink hover:bg-card'
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />

@@ -24,7 +24,7 @@ export function FilterPills() {
         onClick={toggleSortOrder}
         title={`Sort order: ${sortOrder === 'newest' ? 'Newest first' : 'Largest first'}`}
         aria-label={`Toggle sort order. Currently ${sortOrder === 'newest' ? 'newest first' : 'largest first'}`}
-        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-surface text-ink transition-colors duration-150 hover:bg-white"
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-surface text-ink transition-colors duration-150 hover:bg-card"
       >
         <SlidersHorizontal className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
       </button>
@@ -39,8 +39,8 @@ export function FilterPills() {
             aria-pressed={isActive}
             className={`h-9 shrink-0 whitespace-nowrap rounded-full px-4 text-[13px] transition-all duration-150 ${
               isActive
-                ? 'bg-ink font-medium text-white opacity-100'
-                : 'bg-surface font-normal text-ink opacity-65 hover:bg-white hover:opacity-100'
+                ? 'bg-ink font-medium text-on-ink opacity-100'
+                : 'bg-surface font-normal text-ink opacity-65 hover:bg-card hover:opacity-100'
             }`}
           >
             {filter.label}

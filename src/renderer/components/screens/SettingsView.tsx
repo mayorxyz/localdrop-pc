@@ -1,12 +1,19 @@
-import { type FormEvent, useEffect, useState } from 'react';
-import { FolderOpen, Lock, ShieldAlert } from 'lucide-react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { FolderOpen, Lock, Monitor, Moon, ShieldAlert, Sun } from 'lucide-react';
 import {
+  DEVICE_NAME_MAX_LENGTH,
   MAX_CONCURRENT_FILES,
   SettingsSchema,
   type DeviceType,
 } from '../../../shared/protocol';
 import { getBridge } from '../../bridge/runtime';
-import { useLocalDropStore } from '../../store/useLocalDropStore';
+import { type ThemeMode, useLocalDropStore } from '../../store/useLocalDropStore';
+
+const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Sun }> = [
+  { id: 'system', label: 'System', icon: Monitor },
+  { id: 'light', label: 'Light', icon: Sun },
+  { id: 'dark', label: 'Dark', icon: Moon },
+];
 
 function ToggleRow({
   id,
@@ -40,8 +47,8 @@ function ToggleRow({
         }`}
       >
         <span
-          className={`absolute top-1 h-5 w-5 rounded-full bg-white transition-transform duration-150 ${
-            checked ? 'left-6' : 'left-1'
+          className={`absolute top-1 h-5 w-5 rounded-full transition-transform duration-150 ${
+            checked ? 'left-6 bg-on-ink' : 'left-1 bg-white'
           }`}
         />
       </button>
@@ -51,26 +58,93 @@ function ToggleRow({
 
 export function SettingsView() {
   const settings = useLocalDropStore((s) => s.settings);
+  const bridgeUnavailable = useLocalDropStore((s) => s.bridgeUnavailable);
+  const firewallStatus = useLocalDropStore((s) => s.firewallStatus);
+  const downloadDirNotice = useLocalDropStore((s) => s.downloadDirNotice);
+  const theme = useLocalDropStore((s) => s.theme);
+  const setTheme = useLocalDropStore((s) => s.setTheme);
   const updateSettings = useLocalDropStore((s) => s.updateSettings);
+  const allowFirewall = useLocalDropStore((s) => s.allowFirewall);
 
   const [draft, setDraft] = useState(settings);
   const [error, setError] = useState<string | null>(null);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const nameSaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
 
+  useEffect(() => {
+    return () => {
+      if (nameSaveTimerRef.current !== null) {
+        window.clearTimeout(nameSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  function commitDeviceNameImmediately(rawName: string) {
+    const trimmed = rawName.trim();
+    if (!trimmed) {
+      setNameError('Device name cannot be empty.');
+      return;
+    }
+    if (trimmed.length > DEVICE_NAME_MAX_LENGTH) {
+      setNameError(`Device name must be ${DEVICE_NAME_MAX_LENGTH} characters or fewer.`);
+      return;
+    }
+    setNameError(null);
+    if (trimmed === settings.deviceName || bridgeUnavailable) return;
+    void updateSettings(
+      { ...settings, deviceName: trimmed },
+      `Device name updated to "${trimmed}"`
+    ).catch((err) => {
+      setNameError(err instanceof Error ? err.message : 'Unable to update device name.');
+    });
+  }
+
+  function handleDeviceNameChange(value: string) {
+    const capped = value.slice(0, DEVICE_NAME_MAX_LENGTH);
+    setDraft((prev) => ({ ...prev, deviceName: capped }));
+    if (nameSaveTimerRef.current !== null) {
+      window.clearTimeout(nameSaveTimerRef.current);
+    }
+    if (!capped.trim()) {
+      setNameError('Device name cannot be empty.');
+      return;
+    }
+    setNameError(null);
+    nameSaveTimerRef.current = window.setTimeout(() => {
+      commitDeviceNameImmediately(capped);
+    }, 300);
+  }
+
   async function handleBrowseDownloadDir() {
+    if (bridgeUnavailable) {
+      setError('Open the LocalDrop desktop app (Electron) to choose a save location.');
+      return;
+    }
     try {
       const picked = await getBridge().pickDirectory(draft.downloadDir || undefined);
-      if (picked) setDraft({ ...draft, downloadDir: picked });
+      if (!picked) return;
+      setDraft((prev) => ({ ...prev, downloadDir: picked }));
+      setError(null);
+      const saved = await updateSettings(
+        { ...settings, deviceName: draft.deviceName.trim() || settings.deviceName, downloadDir: picked },
+        'Save location updated. Existing files stay in the previous folder.'
+      );
+      setDraft((prev) => ({ ...prev, downloadDir: saved.downloadDir }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to open folder picker.');
+      setError(err instanceof Error ? err.message : 'Unable to choose save location.');
     }
   }
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (nameSaveTimerRef.current !== null) {
+      window.clearTimeout(nameSaveTimerRef.current);
+      nameSaveTimerRef.current = null;
+    }
     const parsed = SettingsSchema.safeParse({
       ...draft,
       port: Number(draft.port),
@@ -81,6 +155,7 @@ export function SettingsView() {
       return;
     }
     setError(null);
+    setNameError(null);
     try {
       await updateSettings(parsed.data);
     } catch (err) {
@@ -107,16 +182,39 @@ export function SettingsView() {
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="device-name" className="text-[13px] text-muted-text">
-                Device name
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="device-name" className="text-[13px] text-muted-text">
+                  Device name
+                </label>
+                <span className="text-[12px] text-muted-text tabular-nums">
+                  {draft.deviceName.length}/{DEVICE_NAME_MAX_LENGTH}
+                </span>
+              </div>
               <input
                 id="device-name"
                 type="text"
+                maxLength={DEVICE_NAME_MAX_LENGTH}
                 value={draft.deviceName}
-                onChange={(e) => setDraft({ ...draft, deviceName: e.target.value })}
-                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-white px-4 text-[14px] text-ink"
+                onChange={(e) => handleDeviceNameChange(e.target.value)}
+                onBlur={() => {
+                  if (nameSaveTimerRef.current !== null) {
+                    window.clearTimeout(nameSaveTimerRef.current);
+                    nameSaveTimerRef.current = null;
+                  }
+                  commitDeviceNameImmediately(draft.deviceName);
+                }}
+                aria-invalid={Boolean(nameError)}
+                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-card px-4 text-[14px] text-ink"
               />
+              {nameError ? (
+                <p role="alert" className="mt-1.5 text-[12px] text-error">
+                  {nameError}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-[12px] text-muted-text">
+                  Applies immediately and appears to other devices during discovery and transfers.
+                </p>
+              )}
             </div>
 
             <div>
@@ -129,7 +227,7 @@ export function SettingsView() {
                 onChange={(e) =>
                   setDraft({ ...draft, deviceType: e.target.value as DeviceType })
                 }
-                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-white px-4 text-[14px] text-ink"
+                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-card px-4 text-[14px] text-ink"
               >
                 <option value="desktop">Windows Desktop</option>
                 <option value="laptop">Laptop</option>
@@ -141,7 +239,7 @@ export function SettingsView() {
 
           <div>
             <label htmlFor="download-dir" className="text-[13px] text-muted-text">
-              Download folder
+              Save location
             </label>
             <div className="mt-1.5 flex items-center gap-2">
               <div className="relative flex-1">
@@ -155,26 +253,31 @@ export function SettingsView() {
                   type="text"
                   value={draft.downloadDir}
                   onChange={(e) => setDraft({ ...draft, downloadDir: e.target.value })}
-                  className="h-10 w-full rounded-full border border-line/35 bg-white pl-10 pr-4 text-[14px] text-ink"
+                  className="h-10 w-full rounded-full border border-line/35 bg-card pl-10 pr-4 text-[14px] text-ink"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => void handleBrowseDownloadDir()}
-                className="h-10 shrink-0 rounded-full border border-line px-4 text-[13px] text-ink transition-colors duration-150 hover:bg-bg"
+                className="h-10 shrink-0 whitespace-nowrap rounded-full border border-line px-4 text-[13px] text-ink transition-colors duration-150 hover:bg-bg"
               >
-                Browse…
+                Choose folder…
               </button>
             </div>
+            {downloadDirNotice && (
+              <p role="alert" className="mt-1.5 text-[12px] text-error">
+                {downloadDirNotice}
+              </p>
+            )}
             <p className="mt-1.5 text-[12px] text-muted-text">
-              Writes stay inside this folder and append (1), (2) rather than overwriting.
+              Defaults to Downloads/LocalDrop. Changing it never moves old files, and writes append (1), (2) rather than overwriting.
             </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label htmlFor="server-port" className="text-[13px] text-muted-text">
-                HTTP & discovery port
+                HTTP transfer port (UDP discovery: 45454)
               </label>
               <input
                 id="server-port"
@@ -183,7 +286,7 @@ export function SettingsView() {
                 onChange={(e) => setDraft({ ...draft, port: Number(e.target.value) })}
                 min={1024}
                 max={65535}
-                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-white px-4 text-[14px] text-ink tabular-nums"
+                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-card px-4 text-[14px] text-ink tabular-nums"
               />
             </div>
 
@@ -203,7 +306,7 @@ export function SettingsView() {
                 }
                 min={1}
                 max={MAX_CONCURRENT_FILES}
-                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-white px-4 text-[14px] text-ink tabular-nums"
+                className="mt-1.5 h-10 w-full rounded-full border border-line/35 bg-card px-4 text-[14px] text-ink tabular-nums"
               />
             </div>
           </div>
@@ -244,7 +347,7 @@ export function SettingsView() {
             </button>
             <button
               type="submit"
-              className="h-10 rounded-full bg-ink px-6 text-[14px] text-white transition-opacity duration-150 hover:opacity-85"
+              className="h-10 rounded-full bg-ink px-6 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
             >
               Save settings
             </button>
@@ -252,6 +355,39 @@ export function SettingsView() {
         </form>
 
         <aside className="flex flex-col gap-5">
+          <section className="rounded-[24px] bg-surface p-6">
+            <h2 className="text-[16px] font-medium text-ink">Appearance</h2>
+            <p className="mt-1 text-[13px] text-muted-text">
+              Choose how LocalDrop looks on this device.
+            </p>
+            <div
+              role="radiogroup"
+              aria-label="Appearance"
+              className="mt-4 grid grid-cols-3 gap-2"
+            >
+              {THEME_OPTIONS.map(({ id, label, icon: Icon }) => {
+                const selected = theme === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setTheme(id)}
+                    className={`flex h-9 items-center justify-center gap-1.5 rounded-full text-[13px] transition-colors duration-150 ${
+                      selected
+                        ? 'bg-ink font-medium text-on-ink'
+                        : 'border border-line/35 bg-card text-ink hover:bg-bg'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
           <section className="rounded-[24px] bg-surface p-6">
             <div className="flex items-center gap-2 text-ink">
               <ShieldAlert className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
@@ -261,6 +397,24 @@ export function SettingsView() {
               Transfers run over plain HTTP directly on your local subnet without cloud relays. Only use LocalDrop on home, office, or hotspot Wi-Fi you trust.
             </p>
           </section>
+
+          {firewallStatus.supported && (
+            <section className="rounded-[24px] bg-surface p-6">
+              <h2 className="text-[16px] font-medium text-ink">Windows Firewall</h2>
+              <p className="mt-2 text-[13px] leading-relaxed text-muted-text">
+                {firewallStatus.message}
+              </p>
+              {!firewallStatus.allowed && (
+                <button
+                  type="button"
+                  onClick={() => void allowFirewall()}
+                  className="mt-4 h-9 w-full rounded-full bg-ink px-4 text-[13px] text-on-ink transition-opacity duration-150 hover:opacity-85"
+                >
+                  Allow Private & Public networks
+                </button>
+              )}
+            </section>
+          )}
 
           <section className="rounded-[24px] bg-surface p-6">
             <div className="flex items-center gap-2 text-ink">

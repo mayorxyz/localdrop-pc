@@ -5,7 +5,9 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
+  APP_ID,
   CommitFileRequestSchema,
+  DiscoveryPacketSchema,
   MAX_CONCURRENT_FILES,
   MAX_JSON_BODY_BYTES,
   PreflightRequestSchema,
@@ -15,15 +17,19 @@ import {
   SafeIdSchema,
   STREAM_BUFFER_BYTES,
   TransferRequestSchema,
+  fromWireDeviceType,
+  toWireDeviceType,
   type AppSettings,
+  type DiscoveryPacket,
   type DuplicateFilePlan,
   type DuplicatePolicy,
   type FileMeta,
   type IncomingRequest,
-  type InfoResponse,
+  type PeerDevice,
   type TransferAcceptResponse,
   type TransferProgressEvent,
 } from '../shared/protocol';
+import { inferCategory, inferMimeFromName } from '../shared/format';
 import {
   checkResumeOffset,
   computeFileSha256,
@@ -60,6 +66,7 @@ interface PendingCommit {
 interface ActiveReceiveSession {
   sessionId: string;
   tokenHash: Buffer;
+  tokenHex: string;
   senderId: string;
   senderName: string;
   senderType: IncomingRequest['senderType'];
@@ -99,13 +106,14 @@ export interface LocalDropServerOptions {
   getIdentity: () => {
     id: string;
     name: string;
-    type: InfoResponse['type'];
+    type: PeerDevice['type'];
     os: string;
     port: number;
   };
   getSettings: () => AppSettings;
   onIncomingRequest: (req: IncomingRequest) => void;
   onTransferEvent: (event: TransferProgressEvent) => void;
+  onPeerHello?: (peer: PeerDevice) => void;
   onStatusChange?: (status: { listening: boolean; port: number; error?: string }) => void;
 }
 
@@ -153,9 +161,7 @@ function hashToken(token: string): Buffer {
   return crypto.createHash('sha256').update(token, 'utf8').digest();
 }
 
-function verifyBearerToken(headerValue: string | undefined, expectedHash: Buffer): boolean {
-  if (!headerValue || !headerValue.startsWith('Bearer ')) return false;
-  const token = headerValue.slice('Bearer '.length).trim();
+function tokenHashesEqual(token: string, expectedHash: Buffer): boolean {
   if (token.length < 16 || token.length > 256) return false;
   const actualHash = hashToken(token);
   return (
@@ -176,6 +182,7 @@ export class LocalDropServer {
   private server: http.Server | null = null;
   private listeningPort = 0;
   private readonly sessions = new Map<string, ActiveReceiveSession>();
+  private readonly sessionsByToken = new Map<string, ActiveReceiveSession>();
   private readonly pending = new Map<string, PendingDecision>();
   /** Tracks ONLY .part staging file paths for incomplete sessions */
   private readonly incompleteParts = new Map<string, { downloadDir: string; partPaths: string[] }>();
@@ -189,7 +196,6 @@ export class LocalDropServer {
       void this.handleRequest(req, res);
     });
 
-    // Keep-alive connection reuse & low-latency TCP delivery
     server.keepAliveTimeout = 65_000;
     server.headersTimeout = 66_000;
     server.requestTimeout = 0;
@@ -199,7 +205,15 @@ export class LocalDropServer {
 
     return new Promise((resolve) => {
       server.once('error', (err) => {
-        const message = err instanceof Error ? err.message : 'Unable to start server';
+        const code = (err as NodeJS.ErrnoException)?.code;
+        const message =
+          code === 'EADDRINUSE'
+            ? `TCP port ${port} is already in use by another app.`
+            : code === 'EACCES'
+              ? `Permission denied on TCP port ${port}. Check Windows Firewall permissions.`
+              : err instanceof Error
+                ? err.message
+                : 'Unable to start server';
         this.options.onStatusChange?.({ listening: false, port, error: message });
         resolve({ listening: false, port, error: message });
       });
@@ -224,6 +238,7 @@ export class LocalDropServer {
       this.abortSessionStreams(session);
     }
     this.sessions.clear();
+    this.sessionsByToken.clear();
 
     if (!this.server) return;
     const serverToClose = this.server;
@@ -276,20 +291,29 @@ export class LocalDropServer {
     } else {
       this.emitSessionEvent(session, 'cancelled', undefined, undefined, 'Cancelled on this device.');
     }
-    this.sessions.delete(sessionId);
+    this.removeSession(session);
     return true;
   }
 
-  /**
-   * Deletes ONLY the .part staging files (and their .part.json metadata) for an incomplete session.
-   * Never deletes completed or existing files.
-   */
   async removeIncomplete(sessionId: string): Promise<{ removedCount: number }> {
     const entry = this.incompleteParts.get(sessionId);
     if (!entry) return { removedCount: 0 };
     const removedCount = await removePartFilesOnly(entry.downloadDir, entry.partPaths);
     this.incompleteParts.delete(sessionId);
     return { removedCount };
+  }
+
+  private removeSession(session: ActiveReceiveSession): void {
+    this.sessions.delete(session.sessionId);
+    this.sessionsByToken.delete(session.tokenHex);
+  }
+
+  private findSessionByToken(rawToken: string | null): ActiveReceiveSession | null {
+    if (!rawToken || rawToken.length < 16 || rawToken.length > 256) return null;
+    const key = hashToken(rawToken).toString('hex');
+    const session = this.sessionsByToken.get(key);
+    if (!session) return null;
+    return tokenHashesEqual(rawToken, session.tokenHash) ? session : null;
   }
 
   private collectSessionPartPaths(session: ActiveReceiveSession): string[] {
@@ -362,77 +386,115 @@ export class LocalDropServer {
     });
   }
 
+  private buildDiscoveryInfo(): DiscoveryPacket {
+    const id = this.options.getIdentity();
+    return {
+      app: APP_ID,
+      v: PROTOCOL_VERSION,
+      id: id.id,
+      name: id.name,
+      type: toWireDeviceType(id.type),
+      port: id.port,
+    };
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = req.method ?? 'GET';
-    const rawUrl = req.url ?? '/';
-    let pathname = '/';
+    let parsedUrl: URL;
     try {
-      pathname = new URL(rawUrl, 'http://localhost').pathname;
+      parsedUrl = new URL(req.url ?? '/', 'http://localhost');
     } catch {
       sendJson(res, 400, { error: 'Malformed request URL.' });
       return;
     }
+    const { pathname, searchParams } = parsedUrl;
 
+    // GET /info -> returns exact discovery JSON
     if (method === 'GET' && pathname === '/info') {
-      const id = this.options.getIdentity();
-      const response: InfoResponse = {
-        id: id.id,
-        name: id.name,
-        type: id.type,
-        os: id.os,
-        version: PROTOCOL_VERSION,
-        port: id.port,
-        accepting: true,
-      };
-      sendJson(res, 200, response);
+      sendJson(res, 200, this.buildDiscoveryInfo());
       return;
     }
 
-    if (method === 'POST' && pathname === '/transfer/preflight') {
+    // POST /hello -> QR scanner sends its discovery JSON so both sides list each other
+    if (method === 'POST' && pathname === '/hello') {
+      await this.handleHello(req, res);
+      return;
+    }
+
+    // POST /preflight -> checks name+size matches only before hashing
+    if (method === 'POST' && pathname === '/preflight') {
       await this.handlePreflight(req, res);
       return;
     }
 
-    if (method === 'POST' && pathname === '/transfer/request') {
+    // POST /request -> exact localdrop transfer request { id, name, files:[{fileId,name,size}] }
+    if (method === 'POST' && pathname === '/request') {
       await this.handleTransferRequest(req, res);
       return;
     }
 
-    const cancelMatch = /^\/transfer\/([^/]+)\/cancel$/.exec(pathname);
-    if (method === 'POST' && cancelMatch) {
-      this.handleCancel(req, res, decodeURIComponent(cancelMatch[1]));
+    // POST /upload?token=&fileId= -> raw file stream upload
+    if (method === 'POST' && pathname === '/upload') {
+      const token = searchParams.get('token');
+      const fileId = searchParams.get('fileId') ?? '';
+      await this.handleFileUpload(req, res, token, fileId);
       return;
     }
 
-    const commitMatch = /^\/transfer\/([^/]+)\/([^/]+)\/commit$/.exec(pathname);
-    if (method === 'POST' && commitMatch) {
-      await this.handleFileCommit(
-        req,
-        res,
-        decodeURIComponent(commitMatch[1]),
-        decodeURIComponent(commitMatch[2])
-      );
+    // POST /commit?token=&fileId= -> verify size + SHA-256 before atomic rename/replace
+    if (method === 'POST' && pathname === '/commit') {
+      const token = searchParams.get('token');
+      const fileId = searchParams.get('fileId') ?? '';
+      await this.handleFileCommit(req, res, token, fileId);
       return;
     }
 
-    const uploadMatch = /^\/transfer\/([^/]+)\/([^/]+)$/.exec(pathname);
-    if (method === 'PUT' && uploadMatch) {
-      await this.handleFileUpload(
-        req,
-        res,
-        decodeURIComponent(uploadMatch[1]),
-        decodeURIComponent(uploadMatch[2])
-      );
+    // POST /cancel?token= -> cancel active transfer session
+    if (method === 'POST' && pathname === '/cancel') {
+      this.handleCancel(res, searchParams.get('token'));
       return;
     }
 
     sendJson(res, 404, { error: 'Not found.' });
   }
 
-  /**
-   * Checks which incoming files already exist on disk with matching name and size.
-   * Does NOT read or hash file bytes so non-matching transfers stay zero-overhead.
-   */
+  private async handleHello(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let rawBody: unknown;
+    try {
+      rawBody = await readJsonBody(req, 32 * 1024);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid hello payload.' });
+      return;
+    }
+
+    const parsed = DiscoveryPacketSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      sendJson(res, 400, { error: 'Invalid peer discovery JSON.' });
+      return;
+    }
+
+    const packet = parsed.data;
+    const identity = this.options.getIdentity();
+    if (packet.id !== identity.id) {
+      const senderIp = formatPeerIp(req.socket.remoteAddress);
+      const peer: PeerDevice = {
+        id: packet.id,
+        name: packet.name,
+        type: fromWireDeviceType(packet.type),
+        os: packet.type === 'mobile' ? 'Mobile' : 'PC',
+        ip: senderIp,
+        port: packet.port,
+        online: true,
+        lastSeenMs: 0,
+        source: 'qr',
+        version: packet.v,
+      };
+      this.options.onPeerHello?.(peer);
+    }
+
+    sendJson(res, 200, this.buildDiscoveryInfo());
+  }
+
   private async handlePreflight(
     req: http.IncomingMessage,
     res: http.ServerResponse
@@ -467,10 +529,10 @@ export class LocalDropServer {
         );
         const stat = await fs.promises.stat(targetPath);
         if (stat.isFile() && stat.size === file.size) {
-          matchingFileIds.push(file.id);
+          matchingFileIds.push(file.fileId);
         }
       } catch {
-        // File does not exist yet or path invalid
+        // File does not exist yet
       }
     }
 
@@ -501,12 +563,21 @@ export class LocalDropServer {
     }
 
     const transferReq = parsed.data;
-    const computedTotal = transferReq.files.reduce((sum, f) => sum + f.size, 0);
-    if (computedTotal !== transferReq.totalBytes) {
-      sendJson(res, 400, { error: 'Declared totalBytes does not match file sizes.' });
-      return;
-    }
+    const filesMeta: FileMeta[] = transferReq.files.map((item) => {
+      const mime = item.mime ?? inferMimeFromName(item.name);
+      return {
+        id: item.fileId,
+        name: item.name,
+        size: item.size,
+        mime,
+        category: item.category ?? inferCategory(item.name, mime),
+        sha256: item.sha256,
+        relativePath: item.relativePath,
+        mtimeMs: item.mtimeMs,
+      };
+    });
 
+    const computedTotal = filesMeta.reduce((sum, f) => sum + f.size, 0);
     const settings = this.options.getSettings();
     const spaceCheck = await hasEnoughFreeSpace(settings.downloadDir, computedTotal);
     if (!spaceCheck.ok) {
@@ -518,7 +589,7 @@ export class LocalDropServer {
     }
 
     // Check which incoming files already exist BEFORE prompting the user.
-    // Hash existing local files ONLY when both name and size match (and sender sent sha256).
+    // Hash existing local files ONLY when name and size match (and sender sent sha256).
     const duplicates: DuplicateFilePlan[] = [];
     const identicalSet = new Set<string>();
     const resolvedTargets = new Map<
@@ -526,7 +597,7 @@ export class LocalDropServer {
       { targetDir: string; targetPath: string; targetName: string; exists: boolean }
     >();
 
-    for (const file of transferReq.files) {
+    for (const file of filesMeta) {
       let resolved: { targetDir: string; targetPath: string; targetName: string };
       try {
         resolved = resolveTargetFilePath(
@@ -573,12 +644,12 @@ export class LocalDropServer {
     const requestId = `req-${crypto.randomBytes(8).toString('hex')}`;
     const incoming: IncomingRequest = {
       id: requestId,
-      senderId: transferReq.senderId,
-      senderName: transferReq.senderName,
-      senderType: transferReq.senderType,
+      senderId: transferReq.id,
+      senderName: transferReq.name,
+      senderType: transferReq.type ? fromWireDeviceType(transferReq.type) : 'phone',
       senderIp: formatPeerIp(req.socket.remoteAddress),
       folderName: transferReq.folderName,
-      files: transferReq.files,
+      files: filesMeta,
       totalBytes: computedTotal,
       requestedAtIso: new Date().toISOString(),
       duplicates: duplicates.length > 0 ? duplicates : undefined,
@@ -617,14 +688,14 @@ export class LocalDropServer {
     for (const file of incoming.files) {
       const target = resolvedTargets.get(file.id)!;
 
-      // Identical files (same name, size, and SHA-256) are always skipped as "Already exists"
+      // Identical files (same name, size, and SHA-256) are auto-skipped as "Already exists"
       if (identicalSet.has(file.id)) {
         alreadyExistsFileIds.push(file.id);
         skippedFileIds.push(file.id);
         continue;
       }
 
-      // Apply per-file duplicate policy; default is Keep both
+      // Per-file duplicate choice; default is Keep both (never overwrite)
       let policy: DuplicatePolicy | 'new' = 'new';
       if (target.exists) {
         policy = outcome.decisions?.[file.id] ?? 'keep-both';
@@ -674,9 +745,13 @@ export class LocalDropServer {
 
     const sessionId = `sess-${crypto.randomBytes(8).toString('hex')}`;
     const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = hashToken(token);
+    const tokenHex = tokenHash.toString('hex');
+
     const session: ActiveReceiveSession = {
       sessionId,
-      tokenHash: hashToken(token),
+      tokenHash,
+      tokenHex,
       senderId: incoming.senderId,
       senderName: incoming.senderName,
       senderType: incoming.senderType,
@@ -711,13 +786,13 @@ export class LocalDropServer {
       this.emitSessionEvent(session, 'completed', 0, undefined, undefined, note, false);
     } else {
       this.sessions.set(sessionId, session);
+      this.sessionsByToken.set(tokenHex, session);
       this.emitSessionEvent(session, 'started', 0);
     }
 
     const response: TransferAcceptResponse = {
-      accepted: true,
-      sessionId,
       token,
+      accepted: true,
       acceptedFileIds,
       skippedFileIds: skippedFileIds.length > 0 ? skippedFileIds : undefined,
       alreadyExistsFileIds: alreadyExistsFileIds.length > 0 ? alreadyExistsFileIds : undefined,
@@ -726,22 +801,9 @@ export class LocalDropServer {
     sendJson(res, 200, response);
   }
 
-  private handleCancel(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    rawSessionId: string
-  ): void {
-    const idCheck = SafeIdSchema.safeParse(rawSessionId);
-    if (!idCheck.success) {
-      sendJson(res, 400, { error: 'Invalid session identifier.' });
-      return;
-    }
-    const session = this.sessions.get(idCheck.data);
+  private handleCancel(res: http.ServerResponse, token: string | null): void {
+    const session = this.findSessionByToken(token);
     if (!session) {
-      sendJson(res, 404, { error: 'Session not found.' });
-      return;
-    }
-    if (!verifyBearerToken(req.headers.authorization, session.tokenHash)) {
       sendJson(res, 401, { error: 'Invalid or missing session token.' });
       return;
     }
@@ -766,31 +828,25 @@ export class LocalDropServer {
     } else {
       this.emitSessionEvent(session, 'cancelled', 0, undefined, 'Cancelled by sender.');
     }
-    this.sessions.delete(session.sessionId);
+    this.removeSession(session);
     sendJson(res, 200, { cancelled: true });
   }
 
   private async handleFileUpload(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    rawSessionId: string,
+    rawToken: string | null,
     rawFileId: string
   ): Promise<void> {
-    const sidOk = SafeIdSchema.safeParse(rawSessionId);
-    const fidOk = SafeIdSchema.safeParse(rawFileId);
-    if (!sidOk.success || !fidOk.success) {
-      sendJson(res, 400, { error: 'Invalid session or file identifier.' });
-      return;
-    }
-
-    const session = this.sessions.get(sidOk.data);
+    const session = this.findSessionByToken(rawToken);
     if (!session) {
-      sendJson(res, 404, { error: 'Unknown transfer session.' });
+      sendJson(res, 401, { error: 'Invalid or missing session token.' });
       return;
     }
 
-    if (!verifyBearerToken(req.headers.authorization, session.tokenHash)) {
-      sendJson(res, 401, { error: 'Invalid or missing session token.' });
+    const fidOk = SafeIdSchema.safeParse(rawFileId);
+    if (!fidOk.success) {
+      sendJson(res, 400, { error: 'Invalid file identifier.' });
       return;
     }
 
@@ -827,7 +883,6 @@ export class LocalDropServer {
         ? req.headers['content-range']
         : undefined
     );
-    // Only resume if server validated the .part metadata AND client asked for that exact offset
     const startOffset =
       plan.resumeOffset > 0 && requestedStart === plan.resumeOffset ? plan.resumeOffset : 0;
 
@@ -942,7 +997,7 @@ export class LocalDropServer {
         return;
       }
 
-      // Legacy immediate finalize (for older clients without commit step)
+      // Immediate finalize for minimal localdrop clients without commit step
       if (fileMeta.sha256 && digest && digest.toLowerCase() !== fileMeta.sha256.toLowerCase()) {
         this.markSessionIncomplete(
           session,
@@ -966,7 +1021,6 @@ export class LocalDropServer {
       });
     } catch (err) {
       writeStream.destroy();
-      // Keep the .part file and sidecar metadata so Retry can resume or Remove can delete it.
       if (!session.cancelled && !session.failed) {
         const msg = err instanceof Error ? err.message : 'File upload stream interrupted.';
         this.markSessionIncomplete(session, fileIndex, msg);
@@ -984,31 +1038,21 @@ export class LocalDropServer {
     }
   }
 
-  /**
-   * Verifies size and SHA-256 of the staged .part file before atomically renaming it
-   * into its final destination (keeping any replaced file untouched on failure).
-   */
   private async handleFileCommit(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    rawSessionId: string,
+    rawToken: string | null,
     rawFileId: string
   ): Promise<void> {
-    const sidOk = SafeIdSchema.safeParse(rawSessionId);
-    const fidOk = SafeIdSchema.safeParse(rawFileId);
-    if (!sidOk.success || !fidOk.success) {
-      sendJson(res, 400, { error: 'Invalid session or file identifier.' });
-      return;
-    }
-
-    const session = this.sessions.get(sidOk.data);
+    const session = this.findSessionByToken(rawToken);
     if (!session) {
-      sendJson(res, 404, { error: 'Unknown transfer session.' });
+      sendJson(res, 401, { error: 'Invalid or missing session token.' });
       return;
     }
 
-    if (!verifyBearerToken(req.headers.authorization, session.tokenHash)) {
-      sendJson(res, 401, { error: 'Invalid or missing session token.' });
+    const fidOk = SafeIdSchema.safeParse(rawFileId);
+    if (!fidOk.success) {
+      sendJson(res, 400, { error: 'Invalid file identifier.' });
       return;
     }
 
@@ -1035,7 +1079,6 @@ export class LocalDropServer {
       return;
     }
 
-    // Verify exact final size on disk
     try {
       const partStat = await fs.promises.stat(pending.partPath);
       if (!partStat.isFile() || partStat.size !== fileMeta.size) {
@@ -1053,7 +1096,6 @@ export class LocalDropServer {
       return;
     }
 
-    // Verify SHA-256 before renaming .part -> final path
     const expectedSha = parsed.data.sha256 ?? fileMeta.sha256;
     let actualSha = pending.actualSha256;
     if (expectedSha && !actualSha) {
@@ -1123,7 +1165,7 @@ export class LocalDropServer {
               : undefined;
       this.emitSessionEvent(session, 'completed', fileIndex, undefined, undefined, note, false);
       this.incompleteParts.delete(session.sessionId);
-      this.sessions.delete(session.sessionId);
+      this.removeSession(session);
     } else {
       const now = Date.now();
       if (now - session.lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
@@ -1161,6 +1203,6 @@ export class LocalDropServer {
       undefined,
       parts.length > 0
     );
-    this.sessions.delete(session.sessionId);
+    this.removeSession(session);
   }
 }

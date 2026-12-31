@@ -1,156 +1,167 @@
-# LocalDrop Protocol Changes — Duplicate & Incomplete File Handling
+# localdrop Protocol Specification & Changes
 
-All changes below are **backward compatible** with protocol `v1` (`PROTOCOL_VERSION = 1`). Existing peers that do not implement the new optional endpoints, headers, or fields continue to work without errors.
+This document defines the exact **localdrop v1** LAN protocol used by localdrop (PC) so PC and mobile apps discover and transfer files identically on the same Wi-Fi or hotspot with **no internet** and **no manual IP entry**.
 
----
-
-## 1. Duplicate Pre-Check (`POST /transfer/preflight`)
-
-Avoids hashing large files unless a file with the same target path and exact byte size already exists on the receiver.
-
-- **Endpoint:** `POST /transfer/preflight` (optional; no auth required)
-- **Request JSON:**
-  ```json
-  {
-    "folderName": "OptionalFolder",
-    "files": [
-      {
-        "id": "file_1",
-        "name": "photo.jpg",
-        "size": 1048576,
-        "relativePath": "sub/photo.jpg"
-      }
-    ]
-  }
-  ```
-- **Response JSON (`200 OK`):**
-  ```json
-  {
-    "matchingFileIds": ["file_1"]
-  }
-  ```
-- **Sender rule:** Hash **only** files whose `id` is in `matchingFileIds` before calling `POST /transfer/request`. If a receiver returns `404` / `405` (older peer), skip preflight and send `POST /transfer/request` directly without pre-hashing.
+All duplicate-handling, folder-merge, and `.part` resume extensions below are **backward compatible** with minimal localdrop v1 peers.
 
 ---
 
-## 2. Optional `mtimeMs` on `FileMeta`
+## 1. Discovery (UDP Port `45454`)
 
-Used to verify that a source file has not changed before resuming an incomplete `.part` download.
+- **Multicast group:** `224.0.0.167`
+- **Port:** `45454` (UDP, `reuseAddr: true`, multicast TTL `1`)
+- **Interval:** Every `2000 ms`, broadcast JSON to:
+  1. Multicast `224.0.0.167:45454` on every active IPv4 interface
+  2. Each active interface's directed subnet broadcast address (e.g., `192.168.137.255` for Windows hotspot, `192.168.43.255` for Android hotspot)
+  3. Limited broadcast `255.255.255.255:45454` fallback
+- **Packet JSON:**
+  ```json
+  {
+    "app": "droplink",
+    "v": 1,
+    "id": "<uuid>",
+    "name": "<device name>",
+    "type": "pc",
+    "port": 45455
+  }
+  ```
+  - `type`: `"pc"` or `"mobile"`
+  - `port`: HTTP transfer server port (default `45455`)
+- **Receive rules:**
+  1. Ignore packets whose `id` equals our own device `id`.
+  2. Read the sender's IP from the UDP packet source address (`rinfo.address`), never from the JSON body.
+  3. Show discovered devices **immediately** in the Available devices list.
+  4. If the packet does **not** have `"reply": true`, reply directly via unicast to `rinfo.address:rinfo.port` with the same JSON plus `"reply": true`.
+  5. **Never answer a packet that has `"reply": true`** (prevents ping-pong loops).
+  6. **Remove** any device after **6 seconds** (`6000 ms`) of silence.
+  7. Show a clear error banner if binding UDP `45454` fails (e.g., `EADDRINUSE`, `EACCES`, or no active network interface).
 
+---
+
+## 2. Transfer Server (HTTP Port `45455`)
+
+Every device runs an HTTP/1.1 server bound to `0.0.0.0:45455` (configurable in Settings).
+
+### 2.1 Minimal Required Endpoints (Core localdrop v1)
+
+#### `GET /info`
+Returns the device's exact discovery JSON:
 ```json
 {
-  "id": "file_1",
-  "name": "video.mp4",
-  "size": 52428800,
-  "mime": "video/mp4",
-  "category": "video",
-  "sha256": "<optional 64-char hex>",
-  "relativePath": "Optional/video.mp4",
-  "mtimeMs": 1735584000000
+  "app": "droplink",
+  "v": 1,
+  "id": "<uuid>",
+  "name": "<device name>",
+  "type": "pc",
+  "port": 45455
 }
 ```
 
-- `mtimeMs` is optional (`number`, integer milliseconds since Unix epoch).
-- If omitted by an older sender, receivers must **not** resume a `.part` file and should restart from byte `0`.
+#### `POST /hello`
+Sent by a QR scanner immediately after `GET /info` succeeds so both devices list each other.
+- **Request JSON:** Scanner's discovery JSON (`{ app, v, id, name, type, port }`).
+- **Behavior:** Server derives scanner IP from the TCP socket (`req.socket.remoteAddress`), adds/refreshes the peer with `source: "qr"`, and returns `200 OK` with its own discovery JSON.
 
----
-
-## 3. Duplicate Detection & Folder Merging (`POST /transfer/request`)
-
-When a receiver handles `POST /transfer/request`:
-
-- **Folder merge rule:** Do **not** rename an existing folder to `Folder (1)`. Merge incoming files into `<downloadDir>/<folderName>/`, resolving duplicates per file. **Never delete or modify unrelated files** already inside the existing folder.
-- **Identical file rule:** When an existing target file matches **both** name/path **and** exact byte size, and the sender included `file.sha256`:
-  - Compute SHA-256 of the existing local file.
-  - If hashes match, mark the file as `identical: true` and **auto-skip** it (status shown as `"Already exists"`).
-  - Never hash existing local files whose name or size does not match.
-- **Non-identical duplicates:** Prompt the receiver with:
-  - **Keep both** (default): save as `name (1).ext` (skipping existing final and `.part` files).
-  - **Skip**: keep the existing file untouched.
-  - **Replace**: stage into a temporary `.part` file and replace the existing file **only after** both size and SHA-256 are verified.
-  - Provide an **Apply to all** option when 2 or more non-identical duplicates exist.
-
----
-
-## 4. Extended Accept Response (`POST /transfer/request` -> `200 OK`)
-
-All new response fields are optional:
-
+#### `POST /request`
+Minimal request body:
 ```json
 {
-  "accepted": true,
-  "sessionId": "sess_abc123",
-  "token": "<bearer-token>",
-  "acceptedFileIds": ["file_2"],
-  "skippedFileIds": ["file_1", "file_3"],
-  "alreadyExistsFileIds": ["file_1"],
-  "resumeOffsets": {
-    "file_2": 4194304
-  }
+  "id": "<sender uuid>",
+  "name": "<sender name>",
+  "files": [
+    {
+      "fileId": "f-1",
+      "name": "photo.jpg",
+      "size": 1048576
+    }
+  ]
 }
 ```
+Optional backward-compatible fields:
+- Top-level: `"type": "pc" | "mobile"`, `"folderName": "MyFolder"`
+- Per file: `"mime"`, `"category"`, `"sha256"`, `"relativePath"`, `"mtimeMs"`
 
-- `skippedFileIds`: Files not uploaded (includes user-skipped and identical auto-skipped files).
-- `alreadyExistsFileIds`: Subset of `skippedFileIds` that were identical (same size + SHA-256) so the sender can display `"Already exists"`.
-- `resumeOffsets`: Map of `fileId -> byteOffset` for valid resumable `.part` files.
-- **Zero files to upload:** If `acceptedFileIds` is empty (all skipped / already exist), return `200 OK` with `acceptedFileIds: []`. The sender must treat the transfer as completed without sending any `PUT` requests.
-
----
-
-## 5. Temporary `.part` Staging, Resume & Safe Commit
-
-### 5.1 Staging & Sidecar Metadata
-- Receive file bytes into `<finalPath>.localdrop.part`.
-- Store sidecar metadata at `<finalPath>.localdrop.part.json`:
+Responses:
+- **Declined:** `403 Forbidden` with `{ "accepted": false, "reason": "Transfer declined by recipient." }`
+- **Accepted:** `200 OK` with `{ "token": "<opaque-token>" }` plus optional duplicate/resume fields:
   ```json
   {
-    "sourceName": "video.mp4",
-    "relativePath": "sub/video.mp4",
-    "size": 52428800,
-    "mtimeMs": 1735584000000
+    "token": "<opaque-token>",
+    "accepted": true,
+    "acceptedFileIds": ["f-2"],
+    "skippedFileIds": ["f-1"],
+    "alreadyExistsFileIds": ["f-1"],
+    "resumeOffsets": { "f-2": 4194304 }
   }
   ```
-- **Resume rule:** Resume from `partStat.size` **only** when:
-  1. `0 < partStat.size < file.size`
-  2. `sidecar.sourceName === file.name`
-  3. `sidecar.size === file.size`
-  4. `sidecar.mtimeMs === file.mtimeMs` (both present)
-  5. `sidecar.relativePath === file.relativePath` (or both empty)
-  Otherwise truncate and restart from byte `0`.
+- **Minimal-client rule:** Senders treat omitted `acceptedFileIds` as "all requested files accepted".
 
-### 5.2 Resumed `PUT /transfer/:session/:fileId`
-When `resumeOffsets[fileId] > 0`:
-- Sender hashes local bytes `[0, offset)` first to seed its running SHA-256 state, then streams bytes `[offset, size)`.
-- Sender sends headers:
-  - `Authorization: Bearer <token>`
-  - `Content-Range: bytes <offset>-<size-1>/<size>`
-  - `Content-Length: <size - offset>`
-  - `X-LocalDrop-Defer-Commit: 1` (optional; see 5.3)
-- Receiver verifies the existing `.part` size matches `<offset>`, hashes `.part` bytes `[0, offset)` to seed its running SHA-256 state, appends incoming bytes, and checks final byte count.
-
-### 5.3 Deferred Commit (`POST /transfer/:session/:fileId/commit`)
-When replacing or verifying integrity, the sender includes header `X-LocalDrop-Defer-Commit: 1` on `PUT`:
-- Receiver writes and flushes `.part` and responds `200 OK` with `{ "ok": true, "pendingCommit": true, "bytesReceived": <size>, "sha256": "<hex>" }` **without renaming** the `.part` file yet.
-- Sender then calls:
-  - **Endpoint:** `POST /transfer/:session/:fileId/commit`
-  - **Headers:** `Authorization: Bearer <token>`, `Content-Type: application/json`
-  - **Request JSON:** `{ "sha256": "<64-char hex>" }`
-- Receiver verifies **both**:
-  1. On-disk `.part` file size equals `file.size`
-  2. Receiver-computed SHA-256 equals `body.sha256` (or `file.sha256`)
-- Only if both pass does the receiver atomically rename `.part` to the final path (using a reversible backup swap on Windows if the target already exists) and remove `.part.json`.
-- If verification fails, receiver returns `422 Unprocessable Entity`, leaves the `.part` file for inspection/removal, and leaves any existing final file completely untouched.
-
-### 5.4 Failure & Removal Semantics
-- On disconnect, cancellation mid-stream, or verification failure, keep the `.part` file (and `.part.json`) and report status **`incomplete`** with **Retry** and **Remove** actions.
-- **Remove** deletes **only** files ending in `.localdrop.part` (and their matching `.localdrop.part.json`) inside the configured download folder. Existing final files and unrelated folder files are never touched.
+#### `POST /upload?token=<token>&fileId=<fileId>`
+- Streams the **raw file bytes** as the HTTP request body (never buffered whole in memory).
+- Invalid/missing token returns `401 Unauthorized`.
+- File names and relative paths are sanitized (strips `..`, drive letters, control characters, and Windows reserved names like `CON`/`NUL`).
+- Never overwrites existing files by default (defaults to **Keep both**: `name (1).ext`).
+- Stages every file into `<finalPath>.localdrop.part` and atomically renames only after size (and SHA-256 when provided) is verified.
 
 ---
 
-## 6. Backward Compatibility Matrix
+## 3. QR Fallback Pairing
 
-| Sender | Receiver | Behavior |
-|---|---|---|
-| Old | New | Skips `/preflight`. Receiver still stages into `.part`, checks `file.sha256` if sent, and atomically renames at end of `PUT` (no `/commit` call required). No resume (since `mtimeMs` omitted). |
-| New | Old | `/preflight` fails gracefully and sender skips pre-hashing. Old receiver ignores unknown fields (`mtimeMs`, `X-LocalDrop-Defer-Commit`) and finishes cleanly inside `PUT`. |
-| New | New | Full preflight, identical `"Already exists"` auto-skip, folder merge, per-file Replace/Skip/Keep both, `.part` resume on matching `name`/`size`/`mtimeMs`, and deferred `/commit` SHA-256 verification before replace. |
+- **No manual IP entry** anywhere in the UI.
+- **Show QR** encodes:
+  ```json
+  {
+    "app": "droplink",
+    "ips": ["192.168.1.25", "192.168.137.1"],
+    "port": 45455,
+    "id": "<uuid>",
+    "name": "<device name>"
+  }
+  ```
+- **Scan QR** parses the JSON, tries each IP via `GET /info`, and on first success sends `POST /hello` with its own discovery JSON so both sides list each other immediately.
+
+---
+
+## 4. Optional Backward-Compatible Extensions
+
+### 4.1 Duplicate Pre-Check (`POST /preflight`)
+- Request: `{ "folderName"?: string, "files": [{ "fileId", "name", "size", "relativePath"? }] }`
+- Response: `{ "matchingFileIds": ["f-1"] }`
+- Sender hashes **only** files whose target name/path and exact byte size already exist on the receiver.
+- If a peer does not implement `/preflight`, the sender skips pre-hashing and goes straight to `POST /request`.
+
+### 4.2 Duplicate Handling & Folder Merge
+- Identical files (matching name, size, and SHA-256) are auto-skipped and shown as `"Already exists"`.
+- Non-identical duplicates prompt the receiver with **Keep both** (default), **Skip**, or **Replace**, plus **Apply to all**.
+- Folders merge into `<downloadDir>/<folderName>/`, applying duplicate choices per file and never deleting unrelated files.
+
+### 4.3 Incomplete `.part` Files, Resume & Deferred Commit
+- Receiver writes into `<finalPath>.localdrop.part` with sidecar metadata `<finalPath>.localdrop.part.json` (`sourceName`, `relativePath`, `size`, `mtimeMs`).
+- On retry, resume from `Content-Range: bytes <offset>-<size-1>/<size>` **only** if `sourceName`, `size`, and `mtimeMs` all still match; otherwise restart from byte `0`.
+- When sender passes `X-localdrop-Defer-Commit: 1` on `POST /upload`, receiver responds `{ "ok": true, "pendingCommit": true, "fileId", "bytesReceived", "sha256" }` without renaming yet.
+- Sender then calls `POST /commit?token=<token>&fileId=<fileId>` with `{ "sha256": "<64-char hex>" }`. Receiver verifies disk size + SHA-256 before atomically replacing (keeping the old file untouched on failure).
+- Cancel endpoint: `POST /cancel?token=<token>` cancels the session and retains `.part` files for Retry or Remove.
+- **Remove** deletes **only** `.localdrop.part` and `.localdrop.part.json`.
+
+---
+
+## 5. Platform Requirements
+
+### Windows (this PC app)
+- Inbound firewall allow rules on **both Private and Public** network profiles:
+  - **UDP `45454`** — LAN Discovery (`localdrop LAN Discovery (UDP 45454)`)
+  - **TCP `45455`** (or custom port) — File Transfer (`localdrop File Transfer (TCP 45455)`)
+- Implemented in `src/main/firewall.ts` with status check and one-click UAC elevation button in **Available devices** and **Settings**.
+
+### Android (apply in the separate mobile repo — no Android project lives in this repo)
+- Add permissions in `AndroidManifest.xml`:
+  - `android.permission.INTERNET`
+  - `android.permission.ACCESS_WIFI_STATE`
+  - `android.permission.CHANGE_WIFI_MULTICAST_STATE`
+  - `android.permission.ACCESS_NETWORK_STATE`
+  - `android.permission.CAMERA` (for Scan QR)
+- Hold a `WifiManager.MulticastLock` while discovery is active (release on pause/stop).
+- Allow local HTTP cleartext traffic (`android:usesCleartextTraffic="true"` or a `network_security_config.xml` permitting HTTP on local subnets).
+- Hold a high-performance / low-latency `WifiLock` during active transfers where supported.
+- **Default save location:** Create or reuse `Download/LocalDrop` via `MediaStore` (`RELATIVE_PATH = Environment.DIRECTORY_DOWNLOADS + "/LocalDrop"`) or the Storage Access Framework, without requesting all-files access (`MANAGE_EXTERNAL_STORAGE`). In Settings, show the current **Save location**, allow choosing another folder, persist it without moving old files, and fall back to `Download/LocalDrop` with a user notice if the chosen folder becomes unavailable.
+- **Device name:** Default to the phone model name (`Build.MODEL`), limit to 32 characters, reject empty values, and apply changes immediately to discovery packets and transfers.

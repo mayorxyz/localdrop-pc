@@ -5,15 +5,20 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
-  InfoResponseSchema,
+  APP_ID,
+  DiscoveryPacketSchema,
   Ipv4Schema,
   LARGE_FILE_THRESHOLD_BYTES,
   MAX_CONCURRENT_FILES,
   PreflightResponseSchema,
   PROGRESS_EMIT_INTERVAL_MS,
   PROTOCOL_VERSION,
+  QrPayloadSchema,
   STREAM_BUFFER_BYTES,
   TransferAcceptResponseSchema,
+  fromWireDeviceType,
+  toWireDeviceType,
+  type DiscoveryPacket,
   type FileMeta,
   type LocalDeviceIdentity,
   type PeerDevice,
@@ -46,7 +51,7 @@ function httpGetJson(
   return new Promise((resolve, reject) => {
     const req = http.get(
       url,
-      { timeout: options.timeoutMs ?? 4000, agent: options.agent },
+      { timeout: options.timeoutMs ?? 3500, agent: options.agent },
       (res) => {
         const chunks: Buffer[] = [];
         let total = 0;
@@ -75,7 +80,7 @@ function httpGetJson(
 
     req.setNoDelay(true);
     req.on('timeout', () => {
-      req.destroy(new Error('Connection timed out. Check the IP address and firewall.'));
+      req.destroy(new Error('Connection timed out.'));
     });
     req.on('error', reject);
   });
@@ -84,7 +89,7 @@ function httpGetJson(
 function httpPostJson(
   url: string,
   payload: unknown,
-  options: { timeoutMs?: number; bearerToken?: string; agent?: http.Agent } = {}
+  options: { timeoutMs?: number; agent?: http.Agent } = {}
 ): Promise<{ statusCode: number; body: unknown }> {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(payload);
@@ -94,15 +99,12 @@ function httpPostJson(
       'Content-Length': Buffer.byteLength(data),
       Connection: 'keep-alive',
     };
-    if (options.bearerToken) {
-      headers.Authorization = `Bearer ${options.bearerToken}`;
-    }
 
     const req = http.request(
       {
         hostname: parsedUrl.hostname,
         port: parsedUrl.port,
-        path: parsedUrl.pathname,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: 'POST',
         agent: options.agent,
         headers,
@@ -144,7 +146,6 @@ function httpPostJson(
 
 export class LocalDropClient {
   private readonly activeSessions = new Map<string, ActiveSendSession>();
-  // Reuse persistent TCP connections across requests and file uploads
   private readonly httpAgent = new http.Agent({
     keepAlive: true,
     keepAliveMsecs: 15_000,
@@ -157,25 +158,80 @@ export class LocalDropClient {
     this.httpAgent.destroy();
   }
 
-  async probeDevice(ip: string, port: number): Promise<PeerDevice> {
-    const safeIp = Ipv4Schema.parse(ip);
-    const raw = await httpGetJson(`http://${safeIp}:${port}/info`, {
-      agent: this.httpAgent,
-    });
-    const info = InfoResponseSchema.parse(raw);
+  /**
+   * QR fallback connect flow:
+   *  1. Parse {"app":"droplink","ips":[...],"port":45455,"id":"...","name":"..."}
+   *  2. Try each IP via GET /info (returns discovery JSON)
+   *  3. Send POST /hello with our own discovery JSON so both sides list each other
+   */
+  async connectByQr(rawQrText: string, localDevice: LocalDeviceIdentity): Promise<PeerDevice> {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawQrText);
+    } catch {
+      throw new Error('QR code does not contain valid localdrop pairing JSON.');
+    }
 
-    return {
-      id: info.id,
-      name: info.name,
-      type: info.type,
-      os: info.os,
-      ip: safeIp,
-      port: info.port,
-      online: true,
-      lastSeenMs: 0,
-      source: 'manual',
-      version: PROTOCOL_VERSION,
+    const qrParsed = QrPayloadSchema.safeParse(parsedJson);
+    if (!qrParsed.success) {
+      throw new Error('This QR code is not a valid localdrop device code.');
+    }
+
+    const payload = qrParsed.data;
+    if (payload.id === localDevice.id) {
+      throw new Error('That QR code belongs to this device.');
+    }
+
+    const ourInfo: DiscoveryPacket = {
+      app: APP_ID,
+      v: PROTOCOL_VERSION,
+      id: localDevice.id,
+      name: localDevice.name,
+      type: toWireDeviceType(localDevice.type),
+      port: localDevice.port,
     };
+
+    let lastErr: Error | null = null;
+    for (const ip of payload.ips) {
+      try {
+        const raw = await httpGetJson(`http://${ip}:${payload.port}/info`, {
+          timeoutMs: 3000,
+          agent: this.httpAgent,
+        });
+        const info = DiscoveryPacketSchema.parse(raw);
+        if (info.id === localDevice.id) {
+          throw new Error('That QR code belongs to this device.');
+        }
+
+        // Notify the scanned peer so both sides list each other immediately
+        await httpPostJson(`http://${ip}:${info.port}/hello`, ourInfo, {
+          timeoutMs: 4000,
+          agent: this.httpAgent,
+        }).catch(() => {
+          // Still return the connected device if peer is an older minimal receiver
+        });
+
+        return {
+          id: info.id,
+          name: info.name,
+          type: fromWireDeviceType(info.type),
+          os: info.type === 'mobile' ? 'Mobile' : 'PC',
+          ip,
+          port: info.port,
+          online: true,
+          lastSeenMs: 0,
+          source: 'qr',
+          version: info.v,
+        };
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error('Unable to reach peer.');
+      }
+    }
+
+    throw new Error(
+      `Could not reach ${payload.name} on any IP in the QR code (${payload.ips.join(', ')}). ` +
+        `Check that both devices are on the same Wi-Fi or hotspot. ${lastErr ? lastErr.message : ''}`.trim()
+    );
   }
 
   /**
@@ -212,10 +268,6 @@ export class LocalDropClient {
     return picked;
   }
 
-  /**
-   * Recursively collects metadata for every file inside a folder without
-   * loading any file bytes into memory.
-   */
   async inspectFolderPath(folderPath: string): Promise<PickedFolderResult> {
     const resolvedRoot = path.resolve(folderPath);
     const rootStat = await fs.promises.stat(resolvedRoot);
@@ -264,9 +316,9 @@ export class LocalDropClient {
     session.requests.clear();
     try {
       await httpPostJson(
-        `http://${session.ip}:${session.port}/transfer/${encodeURIComponent(session.sessionId)}/cancel`,
+        `http://${session.ip}:${session.port}/cancel?token=${encodeURIComponent(session.token)}`,
         {},
-        { timeoutMs: 3000, bearerToken: session.token, agent: this.httpAgent }
+        { timeoutMs: 3000, agent: this.httpAgent }
       );
     } catch {
       // Peer may already be offline
@@ -296,15 +348,14 @@ export class LocalDropClient {
     const filesMeta: FileMeta[] = pickedFiles.map(({ localPath: _localPath, ...meta }) => meta);
     const totalBytes = filesMeta.reduce((sum, f) => sum + f.size, 0);
 
-    // Optional backward-compatible preflight: hash ONLY files whose name and size match
-    // an existing file on the receiver so identical files are detected before starting.
+    // Optional preflight: hash ONLY files whose name and size already match on the receiver
     try {
       const preflightRes = await httpPostJson(
-        `http://${safeIp}:${input.port}/transfer/preflight`,
+        `http://${safeIp}:${input.port}/preflight`,
         {
           folderName,
           files: filesMeta.map((f) => ({
-            id: f.id,
+            fileId: f.id,
             name: f.name,
             size: f.size,
             relativePath: f.relativePath,
@@ -326,18 +377,27 @@ export class LocalDropClient {
         }
       }
     } catch {
-      // Older peers without /transfer/preflight proceed normally
+      // Older/minimal localdrop peers without /preflight proceed directly to /request
     }
 
+    // Exact POST /request { id, name, files: [{ fileId, name, size }] } + optional extras
     const requestRes = await httpPostJson(
-      `http://${safeIp}:${input.port}/transfer/request`,
+      `http://${safeIp}:${input.port}/request`,
       {
-        senderId: localDevice.id,
-        senderName: localDevice.name,
-        senderType: localDevice.type,
+        id: localDevice.id,
+        name: localDevice.name,
+        type: toWireDeviceType(localDevice.type),
         folderName,
-        files: filesMeta,
-        totalBytes,
+        files: filesMeta.map((f) => ({
+          fileId: f.id,
+          name: f.name,
+          size: f.size,
+          mime: f.mime,
+          category: f.category,
+          sha256: f.sha256,
+          relativePath: f.relativePath,
+          mtimeMs: f.mtimeMs,
+        })),
       },
       { agent: this.httpAgent }
     );
@@ -356,20 +416,22 @@ export class LocalDropClient {
     }
 
     const accepted = TransferAcceptResponseSchema.parse(requestRes.body);
-    const acceptedSet = new Set(accepted.acceptedFileIds);
+    const localSessionId = `send-${crypto.randomBytes(8).toString('hex')}`;
+    const acceptedFileIds = accepted.acceptedFileIds ?? filesMeta.map((f) => f.id);
+    const acceptedSet = new Set(acceptedFileIds);
     const skippedFileIds = accepted.skippedFileIds ?? [];
     const alreadyExistsFileIds = accepted.alreadyExistsFileIds ?? [];
     const resumeOffsets = accepted.resumeOffsets ?? {};
 
     const session: ActiveSendSession = {
-      sessionId: accepted.sessionId,
+      sessionId: localSessionId,
       ip: safeIp,
       port: input.port,
       token: accepted.token,
       cancelled: false,
       requests: new Set(),
     };
-    this.activeSessions.set(accepted.sessionId, session);
+    this.activeSessions.set(localSessionId, session);
 
     const smallConcurrency = Math.max(1, Math.min(MAX_CONCURRENT_FILES, params.maxConcurrentFiles));
     const startedAtMs = Date.now();
@@ -440,8 +502,7 @@ export class LocalDropClient {
       }
     };
 
-    // If every file was skipped (e.g. identical duplicates), finish cleanly with zero bytes sent
-    if (accepted.acceptedFileIds.length === 0) {
+    if (acceptedFileIds.length === 0) {
       const note =
         alreadyExistsFileIds.length === filesMeta.length
           ? 'Already exists'
@@ -450,7 +511,7 @@ export class LocalDropClient {
             : undefined;
       this.activeSessions.delete(session.sessionId);
       emit('completed', 0, undefined, undefined, note);
-      return { sessionId: accepted.sessionId };
+      return { sessionId: localSessionId };
     }
 
     lastEmitMs = Date.now();
@@ -461,7 +522,6 @@ export class LocalDropClient {
         const allJobs = pickedFiles
           .map((file, index) => ({ file, index }))
           .filter((j) => acceptedSet.has(j.file.id));
-        // Send small files in parallel (3–6 by default); send large files strictly one at a time
         const smallJobs = allJobs.filter((j) => j.file.size < LARGE_FILE_THRESHOLD_BYTES);
         const largeJobs = allJobs.filter((j) => j.file.size >= LARGE_FILE_THRESHOLD_BYTES);
 
@@ -535,7 +595,7 @@ export class LocalDropClient {
       }
     })();
 
-    return { sessionId: accepted.sessionId };
+    return { sessionId: localSessionId };
   }
 
   private async streamSingleFile(params: {
@@ -560,16 +620,17 @@ export class LocalDropClient {
 
     const bytesToSend = Math.max(0, file.size - resumeOffset);
     const headers: http.OutgoingHttpHeaders = {
-      Authorization: `Bearer ${session.token}`,
       'Content-Type': file.mime || 'application/octet-stream',
       'Content-Length': bytesToSend,
-      'Content-Encoding': 'identity', // Never compress before sending
-      'X-LocalDrop-Defer-Commit': '1', // Receiver verifies size & SHA-256 before renaming .part
+      'Content-Encoding': 'identity',
+      'X-localdrop-Defer-Commit': '1',
       Connection: 'keep-alive',
     };
     if (resumeOffset > 0) {
       headers['Content-Range'] = `bytes ${resumeOffset}-${file.size - 1}/${file.size}`;
     }
+
+    const uploadPath = `/upload?token=${encodeURIComponent(session.token)}&fileId=${encodeURIComponent(file.id)}`;
 
     const { finalDigest, pendingCommit } = await new Promise<{
       finalDigest?: string;
@@ -579,8 +640,8 @@ export class LocalDropClient {
         {
           hostname: session.ip,
           port: session.port,
-          path: `/transfer/${encodeURIComponent(session.sessionId)}/${encodeURIComponent(file.id)}`,
-          method: 'PUT',
+          path: uploadPath,
+          method: 'POST',
           agent: this.httpAgent,
           headers,
         },
@@ -612,7 +673,6 @@ export class LocalDropClient {
       let digestResult: string | undefined;
       let bytesSent = resumeOffset;
 
-      // Single-pass inline hashing and progress metering with matching backpressure buffer
       const meter = new Transform({
         highWaterMark: bufferSize,
         transform(chunk: Buffer, _encoding, callback) {
@@ -652,9 +712,9 @@ export class LocalDropClient {
 
     if (pendingCommit && !session.cancelled) {
       const commitRes = await httpPostJson(
-        `http://${session.ip}:${session.port}/transfer/${encodeURIComponent(session.sessionId)}/${encodeURIComponent(file.id)}/commit`,
+        `http://${session.ip}:${session.port}/commit?token=${encodeURIComponent(session.token)}&fileId=${encodeURIComponent(file.id)}`,
         { sha256: finalDigest ?? file.sha256 },
-        { timeoutMs: 30_000, bearerToken: session.token, agent: this.httpAgent }
+        { timeoutMs: 30_000, agent: this.httpAgent }
       );
       if (commitRes.statusCode !== 200) {
         const reason =

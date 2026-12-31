@@ -2,20 +2,23 @@ import dgram from 'node:dgram';
 import os from 'node:os';
 import {
   ANNOUNCE_INTERVAL_MS,
-  DEFAULT_PORT,
+  APP_ID,
   DEVICE_TIMEOUT_MS,
   DISCOVERY_MULTICAST_GROUP,
+  DISCOVERY_PORT,
   DiscoveryPacketSchema,
   PROTOCOL_VERSION,
+  toWireDeviceType,
+  fromWireDeviceType,
   type DeviceType,
   type DiscoveryPacket,
+  type DiscoveryStatus,
   type PeerDevice,
 } from '../shared/protocol';
 
 const MAX_PACKET_BYTES = 2048;
-const PRUNE_INTERVAL_MS = 2_000;
-const INTERFACE_REFRESH_MS = 15_000;
-const REPLY_COOLDOWN_MS = 1_500;
+const PRUNE_INTERVAL_MS = 1_000;
+const INTERFACE_REFRESH_MS = 10_000;
 
 export interface ActiveInterface {
   name: string;
@@ -27,6 +30,7 @@ export interface ActiveInterface {
 export interface DiscoveryServiceOptions {
   getIdentity: () => { id: string; name: string; type: DeviceType; port: number };
   onDevicesUpdated: (devices: PeerDevice[]) => void;
+  onStatusChange?: (status: DiscoveryStatus) => void;
   /** Override multicast/port/timings for automated tests */
   multicastGroup?: string;
   discoveryPort?: number;
@@ -41,7 +45,6 @@ export interface DiscoveryServiceOptions {
 interface TrackedPeer {
   device: PeerDevice;
   lastSeenAtMs: number;
-  lastReplySentAtMs: number;
 }
 
 /**
@@ -65,7 +68,7 @@ export function computeBroadcastAddress(address: string, netmask: string): strin
 
 /**
  * Lists all active IPv4 interfaces, including Wi-Fi, Ethernet, USB tethering,
- * and mobile hotspot adapters (e.g. Windows 192.168.137.x).
+ * and mobile hotspot adapters (e.g. Windows 192.168.137.x or Android 192.168.43.x).
  */
 export function listActiveIpv4Interfaces(includeLoopback = false): ActiveInterface[] {
   const map = os.networkInterfaces();
@@ -90,14 +93,15 @@ export function listActiveIpv4Interfaces(includeLoopback = false): ActiveInterfa
 }
 
 /**
- * Automatic LAN peer discovery using the exact existing DiscoveryPacketSchema:
- *  - UDP multicast 224.0.0.167:53318 on every active IPv4 interface
- *  - Directed subnet broadcast + 255.255.255.255 fallback (for hotspots/routers that block multicast)
- *  - Announces on launch, every 3s, and replies immediately to newly discovered peers
- *  - Drops silent devices after 10s
- *  - Strictly ignores self by device id
- *  - Note for Android companion app: acquire WifiManager.MulticastLock while discovering
- *    so Android delivers multicast packets on 224.0.0.167:53318.
+ * Exact localdrop LAN peer discovery:
+ *  - UDP port 45454
+ *  - Every 2s sends JSON to multicast 224.0.0.167 AND each active interface's broadcast address:
+ *    {"app":"droplink","v":1,"id":"<uuid>","name":"<device name>","type":"pc|mobile","port":45455}
+ *  - Listens on the same port, ignores own id, takes the IP from the UDP packet (rinfo.address)
+ *  - Replies directly to the sender with the same JSON plus "reply":true
+ *  - Never answers a reply (prevents ping-pong loops)
+ *  - Shows devices instantly; REMOVES them after 6s of silence
+ *  - Emits clear DiscoveryStatus error if binding or discovery fails
  */
 export class LocalDropDiscovery {
   private socket: dgram.Socket | null = null;
@@ -108,6 +112,7 @@ export class LocalDropDiscovery {
   private readonly peers = new Map<string, TrackedPeer>();
   private readonly joinedInterfaces = new Set<string>();
   private cachedInterfaces: ActiveInterface[] = [];
+  private status: DiscoveryStatus;
 
   private readonly multicastGroup: string;
   private readonly discoveryPort: number;
@@ -116,13 +121,23 @@ export class LocalDropDiscovery {
 
   constructor(private readonly options: DiscoveryServiceOptions) {
     this.multicastGroup = options.multicastGroup ?? DISCOVERY_MULTICAST_GROUP;
-    this.discoveryPort = options.discoveryPort ?? DEFAULT_PORT;
+    this.discoveryPort = options.discoveryPort ?? DISCOVERY_PORT;
     this.announceIntervalMs = options.announceIntervalMs ?? ANNOUNCE_INTERVAL_MS;
     this.deviceTimeoutMs = options.deviceTimeoutMs ?? DEVICE_TIMEOUT_MS;
+    this.status = {
+      active: false,
+      port: this.discoveryPort,
+      multicastGroup: this.multicastGroup,
+      interfaceCount: 0,
+    };
   }
 
-  async start(): Promise<void> {
-    if (this.socket) return;
+  getStatus(): DiscoveryStatus {
+    return { ...this.status };
+  }
+
+  async start(): Promise<DiscoveryStatus> {
+    if (this.socket) return this.getStatus();
 
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     this.socket = socket;
@@ -131,23 +146,47 @@ export class LocalDropDiscovery {
       this.handleIncomingPacket(msg, rinfo);
     });
 
-    socket.on('error', () => {
-      // Keep running across transient interface changes (e.g. Wi-Fi roam or hotspot toggle)
+    socket.on('error', (err) => {
+      const message =
+        err instanceof Error
+          ? `LAN discovery error on UDP ${this.discoveryPort}: ${err.message}`
+          : `LAN discovery error on UDP ${this.discoveryPort}.`;
+      this.updateStatus({ active: false, error: message });
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        socket.removeListener('listening', onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        socket.removeListener('error', onError);
-        resolve();
-      };
-      socket.once('error', onError);
-      socket.once('listening', onListening);
-      socket.bind(this.discoveryPort, '0.0.0.0');
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          socket.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          socket.removeListener('error', onError);
+          resolve();
+        };
+        socket.once('error', onError);
+        socket.once('listening', onListening);
+        socket.bind(this.discoveryPort, '0.0.0.0');
+      });
+    } catch (err) {
+      this.socket = null;
+      try {
+        socket.close();
+      } catch {
+        // Ignore close error
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const friendly =
+        code === 'EADDRINUSE'
+          ? `UDP port ${this.discoveryPort} is already in use by another app. Close it and restart discovery.`
+          : code === 'EACCES'
+            ? `Permission denied on UDP port ${this.discoveryPort}. Check Windows Firewall permissions.`
+            : err instanceof Error
+              ? `Could not start LAN discovery on UDP ${this.discoveryPort}: ${err.message}`
+              : `Could not start LAN discovery on UDP ${this.discoveryPort}.`;
+      this.updateStatus({ active: false, error: friendly });
+      throw new Error(friendly);
+    }
 
     try {
       socket.setBroadcast(true);
@@ -164,6 +203,20 @@ export class LocalDropDiscovery {
 
     this.refreshInterfacesAndMembership();
 
+    if (this.cachedInterfaces.length === 0) {
+      this.updateStatus({
+        active: true,
+        interfaceCount: 0,
+        error: 'No active Wi-Fi, Ethernet, or hotspot network interface found.',
+      });
+    } else {
+      this.updateStatus({
+        active: true,
+        interfaceCount: this.cachedInterfaces.length,
+        error: undefined,
+      });
+    }
+
     // Announce immediately on launch
     this.announce();
 
@@ -173,11 +226,24 @@ export class LocalDropDiscovery {
 
     this.pruneTimer = setInterval(() => {
       this.pruneStalePeers();
-    }, Math.min(PRUNE_INTERVAL_MS, Math.max(200, Math.floor(this.deviceTimeoutMs / 3))));
+    }, Math.min(PRUNE_INTERVAL_MS, Math.max(200, Math.floor(this.deviceTimeoutMs / 4))));
 
     this.ifaceTimer = setInterval(() => {
+      const prevCount = this.cachedInterfaces.length;
       this.refreshInterfacesAndMembership();
+      if (this.cachedInterfaces.length !== prevCount) {
+        this.updateStatus({
+          active: true,
+          interfaceCount: this.cachedInterfaces.length,
+          error:
+            this.cachedInterfaces.length === 0
+              ? 'No active Wi-Fi, Ethernet, or hotspot network interface found.'
+              : undefined,
+        });
+      }
     }, INTERFACE_REFRESH_MS);
+
+    return this.getStatus();
   }
 
   async stop(): Promise<void> {
@@ -196,6 +262,7 @@ export class LocalDropDiscovery {
 
     this.joinedInterfaces.clear();
     this.peers.clear();
+    this.updateStatus({ active: false, interfaceCount: 0, error: undefined });
 
     if (!this.socket) return;
     const sock = this.socket;
@@ -212,45 +279,47 @@ export class LocalDropDiscovery {
   }
 
   /**
-   * Registers or refreshes a peer added via manual IP or QR code so it stays
-   * visible alongside automatically discovered devices.
+   * Registers or refreshes a peer paired via QR code (/info or POST /hello).
+   * Updates lastSeenAtMs so it also participates cleanly in presence tracking.
    */
-  upsertManualDevice(device: PeerDevice): void {
+  upsertQrDevice(device: PeerDevice): void {
     const identity = this.options.getIdentity();
     if (device.id === identity.id) return;
     this.peers.set(device.id, {
-      device: { ...device, online: true, lastSeenMs: 0 },
+      device: { ...device, source: 'qr', online: true, lastSeenMs: 0 },
       lastSeenAtMs: Date.now(),
-      lastReplySentAtMs: 0,
     });
     this.emitSnapshot();
   }
 
   /**
-   * Sends an immediate announcement across all active interfaces (launch, rescan, or reply).
+   * Sends a discovery announcement on multicast 224.0.0.167 AND each active interface's
+   * broadcast address. When targetAddress is supplied, sends a direct unicast reply
+   * with "reply": true.
    */
-  announce(targetAddress?: string, targetPort?: number): void {
+  announce(targetAddress?: string, targetPort?: number, isReply = false): void {
     const socket = this.socket;
     if (!socket) return;
 
     const identity = this.options.getIdentity();
     const packet: DiscoveryPacket = {
+      app: APP_ID,
+      v: PROTOCOL_VERSION,
       id: identity.id,
       name: identity.name,
-      type: identity.type,
+      type: toWireDeviceType(identity.type),
       port: identity.port,
-      version: PROTOCOL_VERSION,
-      timestamp: Date.now(),
+      ...(isReply ? { reply: true } : {}),
     };
     const buffer = Buffer.from(JSON.stringify(packet), 'utf8');
 
-    // Direct reply to a newly spotted peer
+    // Direct unicast reply to sender
     if (targetAddress) {
       this.safeSend(socket, buffer, targetPort ?? this.discoveryPort, targetAddress);
       return;
     }
 
-    // 1. Multicast on every active interface (ensures hotspot & Wi-Fi both get announced)
+    // Send on every active interface: multicast + directed subnet broadcast
     for (const iface of this.cachedInterfaces) {
       try {
         socket.setMulticastInterface(iface.address);
@@ -258,14 +327,21 @@ export class LocalDropDiscovery {
         // Continue sending even if OS rejects interface hint
       }
       this.safeSend(socket, buffer, this.discoveryPort, this.multicastGroup);
-      // 2. Directed subnet broadcast fallback (e.g. 192.168.1.255, 192.168.137.255)
       this.safeSend(socket, buffer, this.discoveryPort, iface.broadcast);
     }
 
-    // 3. Limited broadcast fallback if no specific interface or router requires it
+    // Limited broadcast fallback for hotspots/routers when not running loopback tests
     if (!this.options.includeLoopbackForTests) {
       this.safeSend(socket, buffer, this.discoveryPort, '255.255.255.255');
     }
+  }
+
+  private updateStatus(partial: Partial<DiscoveryStatus>): void {
+    this.status = {
+      ...this.status,
+      ...partial,
+    };
+    this.options.onStatusChange?.(this.getStatus());
   }
 
   private refreshInterfacesAndMembership(): void {
@@ -335,13 +411,13 @@ export class LocalDropDiscovery {
     if (packet.id === identity.id) return;
 
     const now = Date.now();
-    const senderIp = rinfo.address; // Derive IP from UDP socket, never from packet body
+    const senderIp = rinfo.address; // Derive IP from UDP packet, never from packet body
     const existing = this.peers.get(packet.id);
-    const isNew = !existing;
+    const deviceType = fromWireDeviceType(packet.type);
     const changed =
       !existing ||
       existing.device.name !== packet.name ||
-      existing.device.type !== packet.type ||
+      existing.device.type !== deviceType ||
       existing.device.ip !== senderIp ||
       existing.device.port !== packet.port ||
       !existing.device.online;
@@ -349,32 +425,29 @@ export class LocalDropDiscovery {
     const nextDevice: PeerDevice = {
       id: packet.id,
       name: packet.name,
-      type: packet.type,
-      os: existing?.device.os ?? 'Local network',
+      type: deviceType,
+      os: packet.type === 'mobile' ? 'Mobile' : 'PC',
       ip: senderIp,
       port: packet.port,
       online: true,
       lastSeenMs: 0,
-      source: existing?.device.source === 'qr' ? 'qr' : 'multicast',
-      version: packet.version,
+      source: existing?.device.source === 'qr' ? 'qr' : 'lan',
+      version: packet.v,
     };
 
-    const lastReplySentAtMs = existing?.lastReplySentAtMs ?? 0;
     this.peers.set(packet.id, {
       device: nextDevice,
       lastSeenAtMs: now,
-      lastReplySentAtMs,
     });
 
-    if (isNew || changed) {
+    if (changed) {
       this.emitSnapshot();
     }
 
-    // Immediately reply to newly discovered devices (cooldown avoids ping-pong loops)
-    if (isNew && now - lastReplySentAtMs >= REPLY_COOLDOWN_MS) {
-      const tracked = this.peers.get(packet.id);
-      if (tracked) tracked.lastReplySentAtMs = now;
-      this.announce(senderIp, this.discoveryPort);
+    // Reply directly to the sender with the same JSON plus "reply": true.
+    // NEVER answer a reply.
+    if (!packet.reply) {
+      this.announce(senderIp, rinfo.port || this.discoveryPort, true);
     }
   }
 
@@ -382,13 +455,9 @@ export class LocalDropDiscovery {
     const now = Date.now();
     let changed = false;
 
-    for (const [, tracked] of this.peers) {
-      // Keep manually added peers online even if UDP multicast is blocked on the router;
-      // sending to them probes the real HTTP endpoint directly.
-      if (tracked.device.source === 'manual') continue;
-
-      if (tracked.device.online && now - tracked.lastSeenAtMs > this.deviceTimeoutMs) {
-        tracked.device = { ...tracked.device, online: false };
+    for (const [id, tracked] of this.peers) {
+      if (now - tracked.lastSeenAtMs > this.deviceTimeoutMs) {
+        this.peers.delete(id);
         changed = true;
       }
     }

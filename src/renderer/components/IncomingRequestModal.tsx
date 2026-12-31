@@ -71,11 +71,11 @@ export function IncomingRequestModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="incoming-req-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-5"
       onClick={() => void decline()}
     >
       <div
-        className="w-full max-w-lg rounded-[24px] bg-white p-6 md:p-7"
+        className="w-full max-w-lg rounded-[24px] bg-card p-6 md:p-7"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-4">
@@ -184,7 +184,7 @@ export function IncomingRequestModal() {
                               onClick={() => handleSelectPolicy(dup.fileId, opt.value)}
                               className={`h-7 rounded-full px-2.5 text-[12px] transition-colors duration-150 ${
                                 isSelected
-                                  ? 'bg-ink text-white'
+                                  ? 'bg-ink text-on-ink'
                                   : 'border border-line/40 bg-transparent text-ink hover:bg-surface'
                               }`}
                             >
@@ -218,7 +218,7 @@ export function IncomingRequestModal() {
           <button
             type="button"
             onClick={handleAccept}
-            className="flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 text-[14px] text-white transition-opacity duration-150 hover:opacity-85"
+            className="flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
           >
             <Check className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
             <span>{allIdentical ? 'Done' : 'Accept'}</span>

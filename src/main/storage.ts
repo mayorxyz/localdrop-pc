@@ -404,6 +404,33 @@ export function readJsonSafe<T>(filePath: string): T | null {
 }
 
 /**
+ * Lists all active non-internal IPv4 addresses (LAN, Wi-Fi, Ethernet, hotspot).
+ */
+export function getAllLocalIpv4s(): string[] {
+  const interfaces = os.networkInterfaces();
+  const preferred: string[] = [];
+  const other: string[] = [];
+
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (
+        info.address.startsWith('192.168.') ||
+        info.address.startsWith('10.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(info.address)
+      ) {
+        if (!preferred.includes(info.address)) preferred.push(info.address);
+      } else if (!other.includes(info.address)) {
+        other.push(info.address);
+      }
+    }
+  }
+
+  return [...preferred, ...other];
+}
+
+/**
  * Picks the primary non-internal IPv4 address for LAN display.
  */
 export function getLocalIpv4(): { ip: string; subnet: string } {

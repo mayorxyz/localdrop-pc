@@ -20,7 +20,7 @@ export function DropOverlay() {
       {isDraggingFiles && (
         <div
           aria-live="polite"
-          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-6"
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6"
         >
           <div className="flex h-full w-full flex-col items-center justify-center rounded-[24px] border-[3px] border-dashed border-accent bg-bg/95 text-center">
             <div className="flex h-16 w-16 items-center justify-center rounded-full bg-accent text-ink">
@@ -42,11 +42,11 @@ export function DropOverlay() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="drop-picker-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-5"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-5"
           onClick={clearPendingDrop}
         >
           <div
-            className="w-full max-w-lg rounded-[24px] bg-white p-6 md:p-7"
+            className="w-full max-w-lg rounded-[24px] bg-card p-6 md:p-7"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4">
@@ -82,7 +82,7 @@ export function DropOverlay() {
               <button
                 type="button"
                 onClick={() => void openFilePicker()}
-                className="ml-auto inline-flex h-8 items-center rounded-full border border-line/40 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-white"
+                className="ml-auto inline-flex h-8 items-center rounded-full border border-line/40 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-card"
               >
                 Change files
               </button>
@@ -91,7 +91,7 @@ export function DropOverlay() {
             <div className="mt-5 space-y-2">
               {onlineDevices.length === 0 ? (
                 <p className="rounded-[20px] bg-surface p-4 text-center text-[14px] text-muted-text">
-                  No online devices found yet. Try adding one by IP on the Devices tab.
+                  No online devices found yet. Open the Devices tab to wait for discovery or scan a QR code.
                 </p>
               ) : (
                 onlineDevices.map((device) => (
@@ -110,7 +110,7 @@ export function DropOverlay() {
                         {device.os} · {device.ip}
                       </div>
                     </div>
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-ink text-white">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-ink text-on-ink">
                       <Send className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
                     </span>
                   </button>
