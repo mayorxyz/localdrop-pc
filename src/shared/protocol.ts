@@ -344,3 +344,13 @@ export interface SettingsRepository {
   loadSettings(): AppSettings | null;
   saveSettings(settings: AppSettings): void;
 }
+
+export const DuplicatePolicySchema = z.enum(['replace', 'skip', 'keep-both']);
+export type DuplicatePolicy = z.infer<typeof DuplicatePolicySchema>;
+
+export interface DuplicateFilePlan {
+  fileId: string;
+  existingPath: string;
+  existingName: string;
+  identical: boolean;
+}

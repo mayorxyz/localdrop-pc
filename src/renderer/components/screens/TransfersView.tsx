@@ -48,7 +48,7 @@ export function TransfersView() {
   return (
     <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-6 px-5 py-6 md:px-8">
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[332px_minmax(0,1fr)] lg:gap-8">
-        <aside className="flex flex-col gap-5 lg:sticky lg:top-6">
+        <aside className="flex h-fit flex-col gap-5 lg:sticky lg:top-6 lg:self-start">
           <DeviceCard />
           <TransferCard />
         </aside>
