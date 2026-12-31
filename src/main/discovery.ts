@@ -30,6 +30,7 @@ export interface ActiveInterface {
 export interface DiscoveryServiceOptions {
   getIdentity: () => { id: string; name: string; type: DeviceType; port: number };
   onDevicesUpdated: (devices: PeerDevice[]) => void;
+  onPeerSeen?: (peer: PeerDevice) => void;
   onStatusChange?: (status: DiscoveryStatus) => void;
   /** Override multicast/port/timings for automated tests */
   multicastGroup?: string;
@@ -285,11 +286,13 @@ export class LocalDropDiscovery {
   upsertQrDevice(device: PeerDevice): void {
     const identity = this.options.getIdentity();
     if (device.id === identity.id) return;
+    const nextPeer: PeerDevice = { ...device, source: 'qr', online: true, lastSeenMs: 0 };
     this.peers.set(device.id, {
-      device: { ...device, source: 'qr', online: true, lastSeenMs: 0 },
+      device: nextPeer,
       lastSeenAtMs: Date.now(),
     });
     this.emitSnapshot();
+    this.options.onPeerSeen?.(nextPeer);
   }
 
   /**
@@ -443,6 +446,7 @@ export class LocalDropDiscovery {
     if (changed) {
       this.emitSnapshot();
     }
+    this.options.onPeerSeen?.(nextDevice);
 
     // Reply directly to the sender with the same JSON plus "reply": true.
     // NEVER answer a reply.

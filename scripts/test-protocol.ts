@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { MainStateStore } from '../src/main/state';
@@ -1253,6 +1254,290 @@ async function main(): Promise<void> {
     }
 
     console.log('PASS 16: Bidirectional LAN streaming (PC↔Mobile), Range seeking (206/416), security, decline (403), expiry (408), .m3u playlist, and /stream-stop verified');
+
+    // 17. Pause & auto-resume on dropped connections:
+    //  - .part kept on drop, UI/events show "Waiting for connection"
+    //  - Completed files in batch aren't resent
+    //  - Rediscovery with changed IP matches by device id, calls GET /upload-status,
+    //    resumes with POST /upload?token=&fileId=&offset=<received>, verifies size before rename
+    //  - .part deleted on cancel AND on disconnect token expiry (401 afterwards)
+    const resumeDir = path.join(tmpRoot, 'pause-resume-src');
+    const pauseDlDir = path.join(tmpRoot, 'pause-resume-dl');
+    await fs.promises.mkdir(resumeDir, { recursive: true });
+    await fs.promises.mkdir(pauseDlDir, { recursive: true });
+
+    const completedPayload = crypto.randomBytes(48 * 1024);
+    const largeDropPayload = crypto.randomBytes(384 * 1024);
+    const fileAPath = path.join(resumeDir, 'already-done.bin');
+    const fileBPath = path.join(resumeDir, 'resumable-drop.bin');
+    await fs.promises.writeFile(fileAPath, completedPayload);
+    await fs.promises.writeFile(fileBPath, largeDropPayload);
+
+    const serverEvents17: TransferProgressEvent[] = [];
+    const requestedPaths17: string[] = [];
+    const pauseServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'peer-pause-id', name: 'Pause Phone', type: 'phone', os: 'Android', port: 47561 }),
+      getSettings: () => ({
+        deviceName: 'Pause Phone',
+        deviceType: 'phone',
+        downloadDir: pauseDlDir,
+        port: 47561,
+        maxConcurrentFiles: 1,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      onIncomingRequest: (req) => pauseServer.resolveIncomingDecision(req.id, true),
+      onTransferEvent: (ev) => serverEvents17.push(ev),
+      disconnectTokenTtlMs: 5_000,
+    });
+
+    const srvAny17 = pauseServer as unknown as {
+      handleRequest: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>;
+    };
+    const origHandleReq17 = srvAny17.handleRequest.bind(pauseServer);
+    srvAny17.handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (req.url) {
+        const parsed = new URL(req.url, 'http://localhost');
+        const off = parsed.searchParams.get('offset');
+        requestedPaths17.push(`${req.method} ${parsed.pathname}${off !== null ? `?offset=${off}` : ''}`);
+      }
+      await origHandleReq17(req, res);
+    };
+
+    await pauseServer.start(47561);
+
+    // TCP drop proxy on port 47560 -> forwards to 47561 and cuts connection mid-fileB (~100 KB into fileB)
+    let totalUpBytesThroughProxy = 0;
+    let proxyDropped = false;
+    const dropThresholdBytes = completedPayload.length + 110 * 1024;
+    const proxySockets = new Set<net.Socket>();
+    const tcpDropProxy = net.createServer((clientSock) => {
+      proxySockets.add(clientSock);
+      const upstreamSock = net.connect(47561, '127.0.0.1');
+      proxySockets.add(upstreamSock);
+
+      clientSock.on('data', (chunk: Buffer) => {
+        if (proxyDropped) return;
+        totalUpBytesThroughProxy += chunk.length;
+        if (totalUpBytesThroughProxy >= dropThresholdBytes) {
+          proxyDropped = true;
+          const partialChunk = chunk.subarray(0, Math.min(chunk.length, 4096));
+          if (partialChunk.length > 0) upstreamSock.write(partialChunk);
+          setTimeout(() => {
+            clientSock.destroy();
+            upstreamSock.destroy();
+          }, 15);
+          return;
+        }
+        upstreamSock.write(chunk);
+      });
+      upstreamSock.on('data', (chunk: Buffer) => {
+        if (!clientSock.destroyed) clientSock.write(chunk);
+      });
+      const cleanup = () => {
+        proxySockets.delete(clientSock);
+        proxySockets.delete(upstreamSock);
+        if (!clientSock.destroyed) clientSock.destroy();
+        if (!upstreamSock.destroyed) upstreamSock.destroy();
+      };
+      clientSock.on('error', cleanup);
+      upstreamSock.on('error', cleanup);
+      clientSock.on('close', cleanup);
+      upstreamSock.on('close', cleanup);
+    });
+    await new Promise<void>((resolve) => tcpDropProxy.listen(47560, '127.0.0.1', resolve));
+
+    const pauseClient = new LocalDropClient({ disconnectTokenTtlMs: 5_000 });
+    const clientEvents17: TransferProgressEvent[] = [];
+
+    try {
+      const donePromise = new Promise<TransferProgressEvent>((resolve, reject) => {
+        const startSend = async () => {
+          await pauseClient.sendFiles({
+            input: {
+              ip: '127.0.0.1',
+              port: 47560,
+              peerId: 'peer-pause-id',
+              peerName: 'Pause Phone',
+              peerType: 'phone',
+              filePaths: [fileAPath, fileBPath],
+            },
+            localDevice: {
+              id: 'pc-sender-17',
+              name: 'PC Sender 17',
+              type: 'desktop',
+              os: 'Windows',
+              ip: '127.0.0.1',
+              ips: ['127.0.0.1'],
+              port: 45455,
+              subnet: '127.0.0',
+              online: true,
+            },
+            maxConcurrentFiles: 1,
+            verifySha256: true,
+            onEvent: (ev) => {
+              clientEvents17.push(ev);
+              if (ev.type === 'paused') {
+                // Close drop proxy and wait briefly for server writeStream flush, then verify .part and rediscover on new IP/port
+                tcpDropProxy.close();
+                setTimeout(() => {
+                  const partPath = getPartPath(path.join(pauseDlDir, 'resumable-drop.bin'));
+                  if (!fs.existsSync(partPath)) {
+                    reject(new Error('.part file must be kept on dropped connection'));
+                    return;
+                  }
+                  const partSize = fs.statSync(partPath).size;
+                  if (partSize <= 0 || partSize >= largeDropPayload.length) {
+                    reject(new Error(`Expected partial .part size between 1 and ${largeDropPayload.length - 1}, got ${partSize}`));
+                    return;
+                  }
+
+                  const uploadCountBeforeResume = requestedPaths17.filter((p) => p.startsWith('POST /upload')).length;
+                  if (uploadCountBeforeResume !== 2) {
+                    reject(new Error(`Expected 2 uploads before resume (fileA + dropped fileB), got ${uploadCountBeforeResume}`));
+                    return;
+                  }
+
+                  // Simulate rediscovery matching by peer device id with changed IP & port
+                  const nextIp = process.platform === 'darwin' ? '127.0.0.1' : '127.0.0.2';
+                  pauseClient.handlePeerSeen({
+                    id: 'peer-pause-id',
+                    name: 'Pause Phone',
+                    type: 'phone',
+                    os: 'Android',
+                    ip: nextIp,
+                    port: 47561,
+                    online: true,
+                    lastSeenMs: 0,
+                    source: 'lan',
+                    version: 1,
+                  });
+                }, 100);
+              } else if (ev.type === 'completed') {
+                resolve(ev);
+              } else if (ev.type === 'failed' || ev.type === 'cancelled') {
+                reject(new Error(`Unexpected terminal event: ${ev.type} ${ev.errorMessage ?? ''}`));
+              }
+            },
+          });
+        };
+        void startSend().catch(reject);
+      });
+
+      const finalEv = await donePromise;
+      assert.equal(finalEv.type, 'completed');
+
+      // Check paused event statusNote and errorMessage on both client & server
+      const senderPaused = clientEvents17.find((e) => e.type === 'paused');
+      const receiverPaused = serverEvents17.find((e) => e.type === 'paused');
+      assert.ok(senderPaused, 'Sender must emit paused event');
+      assert.equal(senderPaused.statusNote, 'Waiting for connection');
+      assert.ok(receiverPaused, 'Receiver must emit paused event');
+      assert.equal(receiverPaused.statusNote, 'Waiting for connection');
+
+      // Verify GET /upload-status & POST /upload?offset= were called, and already-done.bin was NOT resent
+      const statusCalls = requestedPaths17.filter((p) => p.startsWith('GET /upload-status'));
+      const offsetCalls = requestedPaths17.filter((p) => p.startsWith('POST /upload?offset='));
+      const uploadCalls = requestedPaths17.filter((p) => p.startsWith('POST /upload'));
+      assert.equal(statusCalls.length, 1, 'GET /upload-status should only query uncompleted fileB');
+      assert.equal(offsetCalls.length, 1, 'POST /upload?offset= should resume fileB');
+      assert.equal(uploadCalls.length, 3, 'Total uploads: fileA (1) + fileB drop (1) + fileB resume (1), fileA NOT resent');
+
+      // Verify final files exist, match exact bytes & SHA-256, and .part was removed after size verification + rename
+      assert.equal(sha256(await fs.promises.readFile(path.join(pauseDlDir, 'already-done.bin'))), sha256(completedPayload));
+      assert.equal(sha256(await fs.promises.readFile(path.join(pauseDlDir, 'resumable-drop.bin'))), sha256(largeDropPayload));
+      assert.equal(fs.existsSync(getPartPath(path.join(pauseDlDir, 'resumable-drop.bin'))), false);
+    } finally {
+      for (const s of proxySockets) s.destroy();
+      tcpDropProxy.close();
+      pauseClient.close();
+      await pauseServer.stop();
+    }
+
+    // Subtest 17b: Cancel while paused deletes .part & .part.json; Expiry after TTL deletes .part & returns 401
+    const cancelExpDlDir = path.join(tmpRoot, 'pause-cancel-exp-dl');
+    await fs.promises.mkdir(cancelExpDlDir, { recursive: true });
+    const expServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'peer-exp-id', name: 'Exp Phone', type: 'phone', os: 'Android', port: 47562 }),
+      getSettings: () => ({
+        deviceName: 'Exp Phone',
+        deviceType: 'phone',
+        downloadDir: cancelExpDlDir,
+        port: 47562,
+        maxConcurrentFiles: 1,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      onIncomingRequest: (req) => expServer.resolveIncomingDecision(req.id, true),
+      onTransferEvent: () => {},
+      disconnectTokenTtlMs: 180,
+    });
+    await expServer.start(47562);
+
+    try {
+      const partCancelTarget = path.join(cancelExpDlDir, 'cancel-me.bin');
+      const partCancelFile = getPartPath(partCancelTarget);
+      const cancelReq = await postJson('http://127.0.0.1:47562/request', {
+        id: 'sender-can-17',
+        name: 'Sender',
+        type: 'pc',
+        files: [{ fileId: 'f-can', name: 'cancel-me.bin', size: 65536 }],
+      });
+      assert.equal(cancelReq.status, 200);
+      const cancelTok = String(cancelReq.json.token);
+      await postTruncated(
+        `http://127.0.0.1:47562/upload?token=${encodeURIComponent(cancelTok)}&fileId=f-can`,
+        crypto.randomBytes(16384),
+        65536
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(fs.existsSync(partCancelFile), true, '.part kept while paused');
+
+      // GET /upload-status reports received bytes
+      const stBeforeCancel = await getJson(`http://127.0.0.1:47562/upload-status?token=${encodeURIComponent(cancelTok)}&fileId=f-can`);
+      assert.equal(stBeforeCancel.status, 200);
+      assert.equal((stBeforeCancel.json as { received: number }).received, 16384);
+
+      // Cancel deletes .part + .part.json and invalidates token
+      const doCancel = await postJson(`http://127.0.0.1:47562/cancel?token=${encodeURIComponent(cancelTok)}`, {});
+      assert.equal(doCancel.status, 200);
+      assert.equal(fs.existsSync(partCancelFile), false, 'Cancel must delete .part');
+      assert.equal(fs.existsSync(getPartMetaPath(partCancelFile)), false, 'Cancel must delete .part.json');
+
+      // Expiry deletes .part + .part.json and rejects subsequent /upload-status with 401
+      const expTarget = path.join(cancelExpDlDir, 'expire-me.bin');
+      const expPart = getPartPath(expTarget);
+      const expReq = await postJson('http://127.0.0.1:47562/request', {
+        id: 'sender-exp-17',
+        name: 'Sender',
+        type: 'pc',
+        files: [{ fileId: 'f-exp', name: 'expire-me.bin', size: 65536 }],
+      });
+      assert.equal(expReq.status, 200);
+      const expTok = String(expReq.json.token);
+      await postTruncated(
+        `http://127.0.0.1:47562/upload?token=${encodeURIComponent(expTok)}&fileId=f-exp`,
+        crypto.randomBytes(8192),
+        65536
+      );
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(fs.existsSync(expPart), false, 'Expired paused transfer must delete .part');
+      assert.equal(fs.existsSync(getPartMetaPath(expPart)), false, 'Expired paused transfer must delete .part.json');
+
+      const stAfterExp = await postJson(`http://127.0.0.1:47562/cancel?token=${encodeURIComponent(expTok)}`, {});
+      assert.equal(stAfterExp.status, 401, 'Expired token must be invalidated');
+      const statusAfterExp = await new Promise<number>((resolve, reject) => {
+        http.get(`http://127.0.0.1:47562/upload-status?token=${encodeURIComponent(expTok)}&fileId=f-exp`, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }).on('error', reject);
+      });
+      assert.equal(statusAfterExp, 401, 'GET /upload-status must return 401 after token expiry');
+    } finally {
+      await expServer.stop();
+    }
+
+    console.log('PASS 17: Pause ("Waiting for connection"), .part retention, IP-changed rediscovery auto-resume via /upload-status + /upload?offset=, completed-file skip, cancel & expiry cleanup verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

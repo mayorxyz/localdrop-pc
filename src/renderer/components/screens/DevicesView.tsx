@@ -25,7 +25,7 @@ export function DevicesView() {
   const refreshDiscovery = useLocalDropStore((s) => s.refreshDiscovery);
   const connectByQr = useLocalDropStore((s) => s.connectByQr);
   const allowFirewall = useLocalDropStore((s) => s.allowFirewall);
-  const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
+  const pickAndSendToDevice = useLocalDropStore((s) => s.pickAndSendToDevice);
 
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [showQr, setShowQr] = useState(true);
@@ -63,10 +63,6 @@ export function DevicesView() {
       active = false;
     };
   }, [pairingPayload]);
-
-  function handleSendDirect() {
-    void openFilePicker();
-  }
 
   const onlineDevices = devices.filter((d) => d.online);
 
@@ -207,7 +203,7 @@ export function DevicesView() {
                     </span>
                     <button
                       type="button"
-                      onClick={handleSendDirect}
+                      onClick={() => void pickAndSendToDevice(device)}
                       className="flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-ink px-4 text-[13px] text-on-ink transition-opacity duration-150 hover:opacity-85"
                     >
                       <Send className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />

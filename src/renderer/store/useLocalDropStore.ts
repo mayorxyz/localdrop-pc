@@ -122,7 +122,7 @@ interface LocalDropState {
 
   // Current-session transfer actions
   cancelActiveTransfer: () => Promise<void>;
-  cancelTransferEntry: (sessionId: string) => Promise<void>;
+  cancelTransferEntry: (sessionId: string, fileId?: string) => Promise<void>;
   retryActiveTransfer: () => void;
   retryTransferEntry: (entryId: string) => Promise<void>;
   removeIncompleteEntry: (entryId: string) => Promise<void>;
@@ -151,6 +151,7 @@ interface LocalDropState {
   stageDroppedFiles: (files: Array<FileMeta & { localPath?: string }>) => void;
   openFilePicker: () => Promise<void>;
   openFolderPicker: () => Promise<void>;
+  pickAndSendToDevice: (device: PeerDevice) => Promise<void>;
   clearPendingDrop: () => void;
   sendPendingDropToDevice: (deviceId: string) => Promise<void>;
 
@@ -366,13 +367,15 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       const status: TransferStatus =
         event.type === 'completed'
           ? 'completed'
-          : event.type === 'incomplete'
-            ? 'incomplete'
-            : event.type === 'failed'
-              ? 'failed'
-              : event.type === 'cancelled'
-                ? 'cancelled'
-                : 'sending';
+          : event.type === 'paused'
+            ? 'paused'
+            : event.type === 'incomplete'
+              ? 'incomplete'
+              : event.type === 'failed'
+                ? 'failed'
+                : event.type === 'cancelled'
+                  ? 'cancelled'
+                  : 'sending';
 
       const prevActive = state.activeTransfer;
       const isSameSession = prevActive?.sessionId === event.sessionId;
@@ -410,48 +413,135 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
               startedAtIso: isSameSession ? prevActive.startedAtIso : event.timestampIso,
             };
 
-      const existingIdx = state.transfers.findIndex((t) => t.sessionId === event.sessionId);
-      const prevEntry = existingIdx >= 0 ? state.transfers[existingIdx] : undefined;
+      const fileStateById = new Map(
+        (event.fileStates ?? []).map((fs) => [fs.fileId, fs])
+      );
 
-      const entry: SessionTransferEntry = {
-        id: prevEntry?.id ?? `tr-${event.sessionId}`,
-        sessionId: event.sessionId,
-        direction: event.direction,
-        peerId: event.peerId,
-        peerName: event.peerName,
-        peerType: event.peerType,
-        peerIp: event.peerIp,
-        peerPort: event.peerPort ?? prevEntry?.peerPort ?? state.settings.port,
-        dateLabel: formatDateLabel(eventDate),
-        timestampIso: event.timestampIso,
-        timeText: formatShortTime(eventDate),
-        status,
-        folderName: event.folderName ?? prevEntry?.folderName,
-        files: mergedFiles.map((f) => {
-          const prevFile = prevEntry?.files.find((pf) => pf.id === f.id);
-          return { ...f, sha256: f.sha256 ?? prevFile?.sha256 };
-        }),
-        totalBytes: event.totalBytes,
-        bytesTransferred: event.bytesTransferred,
-        avgSpeedMbps: event.speedMbps,
-        errorMessage: event.errorMessage,
-        statusNote: event.statusNote,
-        skippedCount: event.skippedCount,
-        alreadyExistsCount: event.alreadyExistsCount,
-        hasIncompletePart: event.hasIncompletePart,
-        retryFilePaths: prevEntry?.retryFilePaths,
-        retryFolderPath: prevEntry?.retryFolderPath,
-      };
+      let nextEntriesForSession: SessionTransferEntry[] = [];
+      if (event.folderName) {
+        const existingIdx = state.transfers.findIndex(
+          (t) => t.sessionId === event.sessionId && !t.fileId
+        );
+        const prevEntry = existingIdx >= 0 ? state.transfers[existingIdx] : undefined;
+        const completedCount =
+          event.completedFilesCount ??
+          (event.fileStates
+            ? event.fileStates.filter((fs) => fs.status === 'completed').length
+            : status === 'completed'
+              ? mergedFiles.length
+              : 0);
 
-      const nextTransfers =
-        existingIdx >= 0
-          ? state.transfers.map((item, idx) => (idx === existingIdx ? entry : item))
-          : [entry, ...state.transfers];
+        nextEntriesForSession = [
+          {
+            id: prevEntry?.id ?? `tr-${event.sessionId}`,
+            sessionId: event.sessionId,
+            direction: event.direction,
+            peerId: event.peerId,
+            peerName: event.peerName,
+            peerType: event.peerType,
+            peerIp: event.peerIp,
+            peerPort: event.peerPort ?? prevEntry?.peerPort ?? state.settings.port,
+            dateLabel: formatDateLabel(eventDate),
+            timestampIso: event.timestampIso,
+            timeText: formatShortTime(eventDate),
+            status,
+            folderName: event.folderName ?? prevEntry?.folderName,
+            completedFilesCount: completedCount,
+            files: mergedFiles.map((f) => {
+              const prevFile = prevEntry?.files.find((pf) => pf.id === f.id);
+              const fs = fileStateById.get(f.id);
+              return { ...f, sha256: fs?.sha256 ?? f.sha256 ?? prevFile?.sha256 };
+            }),
+            totalBytes: event.totalBytes,
+            bytesTransferred: event.bytesTransferred,
+            avgSpeedMbps: event.speedMbps,
+            errorMessage: event.errorMessage,
+            statusNote: event.statusNote,
+            skippedCount: event.skippedCount,
+            alreadyExistsCount: event.alreadyExistsCount,
+            hasIncompletePart: event.hasIncompletePart,
+            retryFilePaths: prevEntry?.retryFilePaths,
+            retryFolderPath: prevEntry?.retryFolderPath,
+          },
+        ];
+      } else {
+        nextEntriesForSession = mergedFiles.map((file, idx) => {
+          const entryId = `tr-${event.sessionId}:${file.id}`;
+          const prevEntry = state.transfers.find((t) => t.id === entryId);
+          const prevFile = prevEntry?.files[0];
+          const fs = fileStateById.get(file.id);
+          const isSingleFallback = mergedFiles.length === 1;
+
+          const rowStatus: TransferStatus = fs
+            ? fs.status
+            : isSingleFallback
+              ? status
+              : status === 'completed' || idx < event.currentFileIndex
+                ? 'completed'
+                : idx === event.currentFileIndex && (status === 'sending' || status === 'paused')
+                  ? status
+                  : status;
+          const rowBytes = fs
+            ? fs.bytesTransferred
+            : isSingleFallback
+              ? event.bytesTransferred
+              : rowStatus === 'completed'
+                ? file.size
+                : 0;
+          const rowSpeed = fs
+            ? fs.speedMbps
+            : isSingleFallback
+              ? event.speedMbps
+              : idx === event.currentFileIndex
+                ? event.speedMbps
+                : 0;
+
+          return {
+            id: entryId,
+            sessionId: event.sessionId,
+            fileId: file.id,
+            direction: event.direction,
+            peerId: event.peerId,
+            peerName: event.peerName,
+            peerType: event.peerType,
+            peerIp: event.peerIp,
+            peerPort: event.peerPort ?? prevEntry?.peerPort ?? state.settings.port,
+            dateLabel: formatDateLabel(eventDate),
+            timestampIso: event.timestampIso,
+            timeText: formatShortTime(eventDate),
+            status: rowStatus,
+            files: [{ ...file, sha256: fs?.sha256 ?? file.sha256 ?? prevFile?.sha256 }],
+            totalBytes: file.size,
+            bytesTransferred: rowBytes,
+            avgSpeedMbps: rowSpeed,
+            errorMessage: fs ? fs.errorMessage : isSingleFallback ? event.errorMessage : undefined,
+            statusNote: fs ? fs.statusNote : isSingleFallback ? event.statusNote : undefined,
+            hasIncompletePart: fs
+              ? fs.hasIncompletePart
+              : isSingleFallback
+                ? event.hasIncompletePart
+                : false,
+            retryFilePaths: prevEntry?.retryFilePaths,
+          };
+        });
+      }
+
+      const nextById = new Map(nextEntriesForSession.map((e) => [e.id, e]));
+      const hasExistingSessionRows = state.transfers.some(
+        (t) => t.sessionId === event.sessionId
+      );
+      const nextTransfers = hasExistingSessionRows
+        ? state.transfers.map((item) => nextById.get(item.id) ?? item)
+        : [...nextEntriesForSession, ...state.transfers];
 
       let toast = state.toastMessage;
-      const itemLabel = entry.folderName
-        ? entry.folderName
-        : `${event.files.length} ${event.files.length === 1 ? 'file' : 'files'}`;
+      const completedNonFolderCount =
+        event.fileStates?.filter((fs) => fs.status === 'completed').length ?? event.files.length;
+      const itemLabel = event.folderName
+        ? event.folderName
+        : completedNonFolderCount <= 1 && event.files.length === 1
+          ? (event.files[0]?.name ?? '1 file')
+          : `${completedNonFolderCount} ${completedNonFolderCount === 1 ? 'file' : 'files'}`;
 
       if (event.type === 'completed') {
         if (event.statusNote === 'Already exists') {
@@ -459,6 +549,8 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         } else {
           toast = `${event.direction === 'sending' ? 'Sent' : 'Received'} ${itemLabel} (${event.peerName})`;
         }
+      } else if (event.type === 'paused') {
+        toast = 'Waiting for connection…';
       } else if (event.type === 'incomplete') {
         toast = event.errorMessage ?? 'Transfer incomplete';
       } else if (event.type === 'failed') {
@@ -540,25 +632,53 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     await get().cancelTransferEntry(current.sessionId);
   },
 
-  cancelTransferEntry: async (sessionId) => {
-    await getBridge().cancelTransfer(sessionId);
-    set((state) => ({
-      activeTransfer:
-        state.activeTransfer?.sessionId === sessionId ? null : state.activeTransfer,
-      transfers: state.transfers.map((item) =>
-        item.sessionId === sessionId && item.status !== 'incomplete'
-          ? { ...item, status: 'cancelled' as TransferStatus, avgSpeedMbps: 0 }
-          : item
-      ),
-      toastMessage: 'Transfer cancelled',
-    }));
+  cancelTransferEntry: async (sessionId, fileId) => {
+    await getBridge().cancelTransfer(sessionId, fileId);
+    set((state) => {
+      const nextTransfers = state.transfers.map((item) => {
+        if (item.sessionId !== sessionId) return item;
+        if (fileId && item.fileId !== fileId) return item;
+        if (item.status === 'incomplete' || item.status === 'completed') return item;
+        return {
+          ...item,
+          status: 'cancelled' as TransferStatus,
+          avgSpeedMbps: 0,
+          bytesTransferred: 0,
+          errorMessage: 'Transfer cancelled.',
+        };
+      });
+      const hasRemainingActive = nextTransfers.some(
+        (item) =>
+          item.sessionId === sessionId &&
+          (item.status === 'sending' || item.status === 'pending' || item.status === 'paused')
+      );
+      return {
+        activeTransfer:
+          state.activeTransfer?.sessionId === sessionId && (!fileId || !hasRemainingActive)
+            ? null
+            : state.activeTransfer,
+        transfers: nextTransfers,
+        toastMessage: 'Transfer cancelled',
+      };
+    });
   },
 
   retryActiveTransfer: () => {
     const active = get().activeTransfer;
     if (!active) return;
-    const match = get().transfers.find((t) => t.sessionId === active.sessionId);
-    if (match) void get().retryTransferEntry(match.id);
+    const retryable = get().transfers.filter(
+      (t) =>
+        t.sessionId === active.sessionId &&
+        (t.status === 'failed' || t.status === 'incomplete' || t.status === 'cancelled')
+    );
+    if (retryable.length > 0) {
+      for (const match of retryable) {
+        void get().retryTransferEntry(match.id);
+      }
+      return;
+    }
+    const first = get().transfers.find((t) => t.sessionId === active.sessionId);
+    if (first) void get().retryTransferEntry(first.id);
   },
 
   retryTransferEntry: async (entryId) => {
@@ -587,17 +707,24 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         filePaths: entry.retryFilePaths,
       });
 
-      set((state) => ({
-        transfers: state.transfers.map((t) =>
-          t.sessionId === sessionId
-            ? {
+      set((state) => {
+        let fileCursor = 0;
+        return {
+          transfers: state.transfers.map((t) => {
+            if (t.sessionId !== sessionId) return t;
+            if (t.folderName) {
+              return {
                 ...t,
                 retryFilePaths: entry.retryFilePaths,
                 retryFolderPath: entry.retryFolderPath,
-              }
-            : t
-        ),
-      }));
+              };
+            }
+            const filePath = entry.retryFilePaths?.[fileCursor];
+            fileCursor += 1;
+            return filePath ? { ...t, retryFilePaths: [filePath] } : t;
+          }),
+        };
+      });
     } catch (err) {
       set({
         toastMessage: err instanceof Error ? err.message : 'Retry failed.',
@@ -609,13 +736,19 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     const entry = get().transfers.find((e) => e.id === entryId);
     if (!entry) return;
     try {
-      await getBridge().removeIncomplete(entry.sessionId);
-      set((state) => ({
-        transfers: state.transfers.filter((t) => t.id !== entryId),
-        activeTransfer:
-          state.activeTransfer?.sessionId === entry.sessionId ? null : state.activeTransfer,
-        toastMessage: 'Removed incomplete download',
-      }));
+      await getBridge().removeIncomplete(entry.sessionId, entry.fileId);
+      set((state) => {
+        const nextTransfers = state.transfers.filter((t) => t.id !== entryId);
+        const stillHasSessionRows = nextTransfers.some((t) => t.sessionId === entry.sessionId);
+        return {
+          transfers: nextTransfers,
+          activeTransfer:
+            state.activeTransfer?.sessionId === entry.sessionId && !stillHasSessionRows
+              ? null
+              : state.activeTransfer,
+          toastMessage: 'Removed incomplete download',
+        };
+      });
     } catch (err) {
       set({
         toastMessage:
@@ -907,6 +1040,54 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     }
   },
 
+  pickAndSendToDevice: async (device) => {
+    try {
+      const picked: PickedLocalFile[] = await getBridge().pickFiles();
+      if (picked.length === 0) return;
+
+      const latestPeer = get().devices.find((d) => d.id === device.id) ?? device;
+      const filePathsToSend = picked.map((f) => f.localPath).filter(Boolean);
+
+      set({
+        pendingDrop: null,
+        activeTab: 'transfers',
+        toastMessage: `Waiting for ${latestPeer.name} to accept…`,
+      });
+
+      if (filePathsToSend.length === 0) {
+        set({
+          toastMessage: 'Could not read local file path. Please try again.',
+        });
+        return;
+      }
+
+      const { sessionId } = await getBridge().sendFiles({
+        ip: latestPeer.ip,
+        port: latestPeer.port,
+        peerId: latestPeer.id,
+        peerName: latestPeer.name,
+        peerType: latestPeer.type,
+        filePaths: filePathsToSend,
+      });
+
+      set((curr) => {
+        let fileCursor = 0;
+        return {
+          transfers: curr.transfers.map((t) => {
+            if (t.sessionId !== sessionId) return t;
+            const filePath = filePathsToSend[fileCursor];
+            fileCursor += 1;
+            return filePath ? { ...t, retryFilePaths: [filePath] } : t;
+          }),
+        };
+      });
+    } catch (err) {
+      set({
+        toastMessage: err instanceof Error ? err.message : `Failed to send to ${device.name}`,
+      });
+    }
+  },
+
   clearPendingDrop: () => set({ pendingDrop: null }),
 
   sendPendingDropToDevice: async (deviceId) => {
@@ -953,17 +1134,24 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       });
 
       // Remember local source paths in memory only so Retry works in this session
-      set((curr) => ({
-        transfers: curr.transfers.map((t) =>
-          t.sessionId === sessionId
-            ? {
+      set((curr) => {
+        let fileCursor = 0;
+        return {
+          transfers: curr.transfers.map((t) => {
+            if (t.sessionId !== sessionId) return t;
+            if (t.folderName) {
+              return {
                 ...t,
                 retryFilePaths: filePathsToSend,
                 retryFolderPath: pending.folderPath,
-              }
-            : t
-        ),
-      }));
+              };
+            }
+            const filePath = filePathsToSend[fileCursor];
+            fileCursor += 1;
+            return filePath ? { ...t, retryFilePaths: [filePath] } : t;
+          }),
+        };
+      });
     } catch (err) {
       set({
         toastMessage: err instanceof Error ? err.message : `Failed to send to ${peer.name}`,

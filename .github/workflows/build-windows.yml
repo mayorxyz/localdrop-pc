@@ -34,10 +34,67 @@ jobs:
       - name: Build Electron app (electron-vite)
         run: npm run electron:build
 
+      - name: Verify built CJS preload under sandbox and ASAR layout
+        run: npm run verify:packaged
+
       - name: Package Windows x64 installer and portable executable
         run: npx electron-builder --win nsis portable --x64 --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Verify real packaged app.asar preload inside dist-electron/win-unpacked
+        run: npx tsx scripts/verify-packaged.ts --asar dist-electron/win-unpacked/resources/app.asar
+
+      - name: Smoke-test unpacked, portable, and installed Windows builds (preload & bridge check)
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
+          $tempProfile = Join-Path $env:RUNNER_TEMP "localdrop-smoke-profile"
+
+          Write-Host "1/3 Testing unpacked packaged app (win-unpacked\LocalDrop.exe --smoke-test)..."
+          New-Item -ItemType Directory -Force -Path "$tempProfile\unpacked" | Out-Null
+          $p1 = Start-Process -FilePath "dist-electron\win-unpacked\LocalDrop.exe" `
+            -ArgumentList "--smoke-test", "--user-data-dir=$tempProfile\unpacked" `
+            -Wait -PassThru
+          if ($p1.ExitCode -ne 0) {
+            Get-Content "$tempProfile\unpacked\localdrop-main.log" -ErrorAction SilentlyContinue
+            throw "Unpacked app smoke test failed with exit code $($p1.ExitCode)"
+          }
+
+          Write-Host "2/3 Testing portable executable (LocalDrop-Portable-$version.exe --smoke-test)..."
+          New-Item -ItemType Directory -Force -Path "$tempProfile\portable" | Out-Null
+          $p2 = Start-Process -FilePath "dist-electron\LocalDrop-Portable-$version.exe" `
+            -ArgumentList "--smoke-test", "--user-data-dir=$tempProfile\portable" `
+            -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            Get-Content "$tempProfile\portable\localdrop-main.log" -ErrorAction SilentlyContinue
+            throw "Portable exe smoke test failed with exit code $($p2.ExitCode)"
+          }
+
+          Write-Host "3/3 Testing silent NSIS installer + installed LocalDrop.exe..."
+          $instDir = Join-Path $env:RUNNER_TEMP "localdrop-installed-test"
+          $pInst = Start-Process -FilePath "dist-electron\LocalDrop-Setup-$version.exe" `
+            -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) {
+            throw "Silent NSIS installer failed with exit code $($pInst.ExitCode)"
+          }
+          New-Item -ItemType Directory -Force -Path "$tempProfile\installed" | Out-Null
+          $installedExe = Join-Path $instDir "LocalDrop.exe"
+          if (-not (Test-Path $installedExe)) {
+            throw "Installed LocalDrop.exe not found at $installedExe"
+          }
+          $p3 = Start-Process -FilePath $installedExe `
+            -ArgumentList "--smoke-test", "--user-data-dir=$tempProfile\installed" `
+            -Wait -PassThru
+          $uninstaller = Join-Path $instDir "Uninstall LocalDrop.exe"
+          if (Test-Path $uninstaller) {
+            Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait | Out-Null
+          }
+          if ($p3.ExitCode -ne 0) {
+            Get-Content "$tempProfile\installed\localdrop-main.log" -ErrorAction SilentlyContinue
+            throw "Installed app smoke test failed with exit code $($p3.ExitCode)"
+          }
+          Write-Host "All packaged Windows executables passed preload & desktop bridge smoke tests!"
 
       - name: Verify installer and portable executables exist
         shell: pwsh

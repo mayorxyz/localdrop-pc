@@ -140,8 +140,8 @@ Responses:
 - On retry, resume from `Content-Range: bytes <offset>-<size-1>/<size>` **only** if `sourceName`, `size`, and `mtimeMs` all still match; otherwise restart from byte `0`.
 - When sender passes `X-localdrop-Defer-Commit: 1` on `POST /upload`, receiver responds `{ "ok": true, "pendingCommit": true, "fileId", "bytesReceived", "sha256" }` without renaming yet.
 - Sender then calls `POST /commit?token=<token>&fileId=<fileId>` with `{ "sha256": "<64-char hex>" }`. Receiver verifies disk size + SHA-256 before atomically replacing (keeping the old file untouched on failure).
-- Cancel endpoint: `POST /cancel?token=<token>` cancels the session and retains `.part` files for Retry or Remove.
-- **Remove** deletes **only** `.localdrop.part` and `.localdrop.part.json`.
+- Cancel endpoint: `POST /cancel?token=<token>` cancels the session and deletes `.localdrop.part` and `.localdrop.part.json` files.
+- **Remove** deletes **only** `.localdrop.part` and `.localdrop.part.json` after a checksum/commit failure.
 
 ---
 
@@ -218,4 +218,42 @@ Streaming reuses existing UDP `45454` discovery and the existing HTTP server on 
 - Keep serving HTTP streams while the screen is off using a **foreground service** (`foregroundServiceType="mediaPlayback"` or `dataSync` with persistent notification and a Stop action).
 - Hold a partial `PowerManager.WakeLock` and high-performance `WifiManager.WifiLock` while a stream is actively served; release both when stopped.
 - Keep local HTTP cleartext traffic enabled (`usesCleartextTraffic="true"` or local-subnet `network_security_config.xml`).
+
+---
+
+## 7. Pause & Auto-Resume on Dropped Connections
+
+Replaces "delete partial files on connection failure". Partial `.localdrop.part` files are retained when a connection drops and deleted **only on explicit cancel or token expiry** (10 minutes).
+
+### 7.1 Connection Drop Behavior
+- **Receiver & Sender:** On an abrupt socket close/network drop mid-transfer:
+  1. Keep `.localdrop.part` and `.localdrop.part.json` intact on disk (never delete partial files on failure).
+  2. Enter `"paused"` state and show **"Waiting for connection"** in the UI.
+  3. Keep the transfer `token` valid for **10 minutes** (`600,000 ms`) after disconnect.
+
+### 7.2 Rediscovery & Resumption
+1. When the devices rediscover each other (UDP discovery, unicast reply, `/hello`, or QR scan), match paused transfers by **device `id`** (`peer.id`), not IP—because DHCP/hotspot IPs may have changed.
+2. For each uncompleted accepted file (completed files are **never** resent), sender calls:
+   ```
+   GET /upload-status?token=<token>&fileId=<fileId>
+   ```
+   Response (`200 OK`):
+   ```json
+   { "received": 524288 }
+   ```
+   (Returns `401` if the token expired or was cancelled.)
+3. Sender resumes by appending from `received`:
+   ```
+   POST /upload?token=<token>&fileId=<fileId>&offset=<received>
+   ```
+   (Also compatible with `Content-Range: bytes <offset>-<size-1>/<size>`.)
+4. Receiver opens `<finalPath>.localdrop.part`, writes starting at `offset`, hashes `[0, offset)` for SHA-256 continuity, and **verifies the final on-disk size (`stat.size === expectedSize`) before renaming/committing** to the final path.
+
+### 7.3 Cancellation & Expiry
+- **Cancel (`POST /cancel?token=<token>` or local cancel button):** Aborts active streams, invalidates the token, and **deletes** `.localdrop.part` + `.localdrop.part.json`.
+- **10-minute expiry:** If no activity occurs within 10 minutes of disconnect, the receiver invalidates the token, **deletes** `.localdrop.part` + `.localdrop.json`, and marks the session failed.
+
+### 7.4 Android Foreground Service (separate mobile repo)
+- Keep a **foreground service** (`foregroundServiceType="dataSync"` with wake lock + Wi-Fi lock) running while transfers are active **or paused waiting for connection** (10-minute window) so Android does not suspend discovery or the HTTP server when the screen locks or switches apps.
+
 

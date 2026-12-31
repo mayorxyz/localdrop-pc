@@ -1,22 +1,22 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import {
-  IPC_CHANNELS,
-  type ActiveStreamSession,
-  type AppBootstrap,
-  type AppSettings,
-  type DiscoveryStatus,
-  type DuplicatePolicy,
-  type FirewallStatus,
-  type IncomingRequest,
-  type IncomingStreamRequest,
-  type LocalDropBridge,
-  type PeerDevice,
-  type PickedFolderResult,
-  type PickedLocalFile,
-  type SendFilesRequest,
-  type StartStreamInput,
-  type StreamEvent,
-  type TransferProgressEvent,
+import { IPC_CHANNELS } from '../shared/ipc';
+import type {
+  ActiveStreamSession,
+  AppBootstrap,
+  AppSettings,
+  DiscoveryStatus,
+  DuplicatePolicy,
+  FirewallStatus,
+  IncomingRequest,
+  IncomingStreamRequest,
+  LocalDropBridge,
+  PeerDevice,
+  PickedFolderResult,
+  PickedLocalFile,
+  SendFilesRequest,
+  StartStreamInput,
+  StreamEvent,
+  TransferProgressEvent,
 } from '../shared/protocol';
 
 const bridge: LocalDropBridge = {
@@ -65,12 +65,15 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.sendFiles, input);
   },
 
-  cancelTransfer(sessionId: string): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cancelTransfer, { sessionId });
+  cancelTransfer(sessionId: string, fileId?: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cancelTransfer, fileId ? { sessionId, fileId } : { sessionId });
   },
 
-  removeIncomplete(sessionId: string): Promise<{ removedCount: number }> {
-    return ipcRenderer.invoke(IPC_CHANNELS.removeIncomplete, { sessionId });
+  removeIncomplete(sessionId: string, fileId?: string): Promise<{ removedCount: number }> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.removeIncomplete,
+      fileId ? { sessionId, fileId } : { sessionId }
+    );
   },
 
   respondIncoming(
@@ -171,4 +174,9 @@ const bridge: LocalDropBridge = {
   },
 };
 
-contextBridge.exposeInMainWorld('localdrop', bridge);
+try {
+  contextBridge.exposeInMainWorld('localdrop', bridge);
+} catch (err) {
+  console.error('[LocalDrop preload] Failed to expose window.localdrop bridge:', err);
+  throw err;
+}

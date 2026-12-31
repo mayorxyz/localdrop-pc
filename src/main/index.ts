@@ -59,6 +59,39 @@ let firewallStatus: FirewallStatus = {
 let isCleaningUp = false;
 let cleanupDone = false;
 const pendingIncomingStreams = new Map<string, IncomingStreamRequest>();
+const isSmokeTest =
+  process.argv.includes('--smoke-test') || process.env.LOCALDROP_SMOKE_TEST === '1';
+const recordedPreloadErrors: string[] = [];
+
+function writeLogLine(level: 'info' | 'error', message: string, extra?: unknown): void {
+  const suffix =
+    extra === undefined
+      ? ''
+      : extra instanceof Error
+        ? ` | ${extra.stack ?? extra.message}`
+        : ` | ${(() => {
+            try {
+              return JSON.stringify(extra);
+            } catch {
+              return String(extra);
+            }
+          })()}`;
+  const line = `[${new Date().toISOString()}] [${level.toUpperCase()}] ${message}${suffix}`;
+  if (level === 'error') {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+  try {
+    if (app.isReady()) {
+      const logDir = app.getPath('userData');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.appendFileSync(path.join(logDir, 'localdrop-main.log'), `${line}\n`, 'utf8');
+    }
+  } catch {
+    // Ignore file logging errors
+  }
+}
 
 function ipv4ToInt(ip: string): number | null {
   const parts = ip.split('.').map(Number);
@@ -97,24 +130,73 @@ function sendToRenderer<T>(channel: string, payload: T): void {
 }
 
 function createWindow(): void {
-  const iconPath = path.join(__dirname, '../../assets/icon.ico');
+  const iconPath = path.resolve(__dirname, '../../assets/icon.ico');
+  const preloadPath = path.resolve(__dirname, '../preload/index.cjs');
+  const rendererHtmlPath = path.resolve(__dirname, '../renderer/index.html');
+  const preloadExists = fs.existsSync(preloadPath);
+  const rendererExists = fs.existsSync(rendererHtmlPath);
+
+  writeLogLine('info', 'Creating BrowserWindow', {
+    isPackaged: app.isPackaged,
+    appPath: app.getAppPath(),
+    mainDir: __dirname,
+    preloadPath,
+    preloadExists,
+    rendererHtmlPath,
+    rendererExists,
+  });
+
+  if (!preloadExists) {
+    writeLogLine('error', 'Preload script missing at resolved path', { preloadPath });
+  }
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 960,
     minHeight: 640,
+    show: !isSmokeTest,
     backgroundColor: '#E0E0D8',
     title: 'LocalDrop',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, '../preload/index.cjs'),
+      preload: preloadPath,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
       webSecurity: true,
       allowRunningInsecureContent: false,
     },
+  });
+
+  mainWindow.webContents.on('preload-error', (_event, failedPreloadPath, error) => {
+    const msg = `${failedPreloadPath}: ${error.stack ?? error.message}`;
+    recordedPreloadErrors.push(msg);
+    writeLogLine('error', 'Renderer preload-error', msg);
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    writeLogLine('error', 'Renderer did-fail-load', {
+      errorCode,
+      errorDescription,
+      validatedURL,
+    });
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    writeLogLine('error', 'Renderer process gone', details);
+  });
+
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (level >= 2) {
+      writeLogLine(level >= 3 ? 'error' : 'info', 'Renderer console', {
+        level,
+        message,
+        line,
+        sourceId,
+      });
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -136,7 +218,7 @@ function createWindow(): void {
   if (process.env.ELECTRON_RENDERER_URL) {
     void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+    void mainWindow.loadFile(rendererHtmlPath);
   }
 
   mainWindow.on('closed', () => {
@@ -161,6 +243,7 @@ function registerIpcHandlers(): void {
     const { raw } = QrConnectInputSchema.parse(rawInput);
     const peer = await client.connectByQr(raw, stateStore.getLocalDevice());
     discovery?.upsertQrDevice(peer);
+    client.handlePeerSeen(peer);
     return peer;
   });
 
@@ -233,16 +316,16 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.cancelTransfer, async (_event, rawInput: unknown) => {
-    const { sessionId } = CancelTransferSchema.parse(rawInput);
-    const cancelledSend = await client.cancelSession(sessionId);
+    const { sessionId, fileId } = CancelTransferSchema.parse(rawInput);
+    const cancelledSend = await client.cancelSession(sessionId, fileId);
     if (!cancelledSend) {
-      server.cancelLocalReceive(sessionId);
+      await server.cancelLocalReceive(sessionId, fileId);
     }
   });
 
   ipcMain.handle(IPC_CHANNELS.removeIncomplete, async (_event, rawInput: unknown) => {
-    const { sessionId } = RemoveIncompleteSchema.parse(rawInput);
-    return server.removeIncomplete(sessionId);
+    const { sessionId, fileId } = RemoveIncompleteSchema.parse(rawInput);
+    return server.removeIncomplete(sessionId, fileId);
   });
 
   ipcMain.handle(IPC_CHANNELS.respondIncoming, (_event, rawInput: unknown) => {
@@ -435,7 +518,7 @@ function registerIpcHandlers(): void {
   });
 }
 
-const singleInstance = app.requestSingleInstanceLock();
+const singleInstance = isSmokeTest ? true : app.requestSingleInstanceLock();
 if (!singleInstance) {
   app.quit();
 } else {
@@ -445,6 +528,10 @@ if (!singleInstance) {
       mainWindow.focus();
     }
   });
+
+  if (isSmokeTest) {
+    app.disableHardwareAcceleration();
+  }
 
   app.whenReady().then(async () => {
     // Allow camera permission strictly for QR scanning inside the renderer
@@ -493,6 +580,7 @@ if (!singleInstance) {
       },
       onPeerHello: (peer: PeerDevice) => {
         discovery?.upsertQrDevice(peer);
+        client.handlePeerSeen(peer);
       },
       onStatusChange: (status) => {
         serverStatus = status;
@@ -505,6 +593,9 @@ if (!singleInstance) {
         const id = stateStore.getLocalDevice();
         return { id: id.id, name: id.name, type: id.type, port: id.port };
       },
+      onPeerSeen: (peer: PeerDevice) => {
+        client.handlePeerSeen(peer);
+      },
       onDevicesUpdated: (devices: PeerDevice[]) => {
         sendToRenderer(IPC_CHANNELS.onDevicesUpdated, devices);
       },
@@ -516,6 +607,72 @@ if (!singleInstance) {
 
     registerIpcHandlers();
     createWindow();
+
+    if (isSmokeTest && mainWindow) {
+      const smokeWin = mainWindow;
+      const failSmoke = async (reason: string) => {
+        writeLogLine('error', `SMOKE-TEST FAILED: ${reason}`);
+        try {
+          client.close();
+          await Promise.all([discovery?.stop(), server?.stop(), cleanupAllStreamPlaylists()]);
+        } catch {
+          // Ignore cleanup errors during smoke test abort
+        }
+        app.exit(1);
+      };
+
+      const watchdog = setTimeout(() => {
+        void failSmoke('Timed out waiting for packaged Electron window and bridge verification.');
+      }, 15_000);
+
+      smokeWin.webContents.once('did-finish-load', () => {
+        setTimeout(() => {
+          void (async () => {
+            try {
+              if (recordedPreloadErrors.length > 0) {
+                await failSmoke(`Preload errors occurred: ${recordedPreloadErrors.join('; ')}`);
+                return;
+              }
+              const probe = (await smokeWin.webContents.executeJavaScript(`
+                (async () => {
+                  const hasBridge = typeof window.localdrop === 'object' && window.localdrop !== null;
+                  const hasBootstrap = typeof window.localdrop?.bootstrap === 'function';
+                  const bodyText = document.body ? document.body.innerText : '';
+                  const showsMissingBanner = bodyText.includes('Desktop networking requires Electron');
+                  let bootstrapOk = false;
+                  let deviceName = '';
+                  if (hasBootstrap) {
+                    const boot = await window.localdrop.bootstrap();
+                    bootstrapOk = Boolean(boot && boot.localDevice && boot.settings && boot.settings.downloadDir);
+                    deviceName = boot?.localDevice?.name ?? '';
+                  }
+                  return { hasBridge, hasBootstrap, showsMissingBanner, bootstrapOk, deviceName };
+                })()
+              `)) as {
+                hasBridge: boolean;
+                hasBootstrap: boolean;
+                showsMissingBanner: boolean;
+                bootstrapOk: boolean;
+                deviceName: string;
+              };
+
+              if (!probe.hasBridge || !probe.hasBootstrap || probe.showsMissingBanner || !probe.bootstrapOk) {
+                await failSmoke(`Bridge probe failed: ${JSON.stringify(probe)}`);
+                return;
+              }
+
+              clearTimeout(watchdog);
+              writeLogLine('info', 'SMOKE-TEST PASSED', probe);
+              client.close();
+              await Promise.all([discovery?.stop(), server?.stop(), cleanupAllStreamPlaylists()]);
+              app.exit(0);
+            } catch (err) {
+              await failSmoke(err instanceof Error ? err.message : String(err));
+            }
+          })();
+        }, 450);
+      });
+    }
 
     firewallStatus = await checkWindowsFirewall(stateStore.getSettings().port);
     serverStatus = await server.start(stateStore.getSettings().port);

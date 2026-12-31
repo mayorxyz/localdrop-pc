@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   Check,
+  Pause,
   RotateCcw,
   X,
 } from 'lucide-react';
@@ -66,6 +67,7 @@ export function TransferCard() {
       : 0;
   const currentFile = active.files[active.currentFileIndex] ?? active.files[0];
   const isSending = active.status === 'sending';
+  const isPaused = active.status === 'paused';
   const isFailed = active.status === 'failed';
   const isCompleted = active.status === 'completed';
 
@@ -137,6 +139,12 @@ export function TransferCard() {
 
         <div className="text-right text-[13px] text-muted-text">
           {isSending && <span>{formatEta(active.etaSeconds)}</span>}
+          {isPaused && (
+            <span className="inline-flex items-center gap-1 font-medium text-ink">
+              <Pause className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+              Waiting for connection
+            </span>
+          )}
           {isFailed && (
             <span className="inline-flex items-center gap-1 font-medium text-error">
               <AlertCircle className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
@@ -169,6 +177,12 @@ export function TransferCard() {
           <span>{percent}%</span>
         </div>
       </div>
+
+      {isPaused && (
+        <p className="mt-3 rounded-[16px] bg-bg px-3 py-2 text-[12px] text-muted-text">
+          Waiting for connection. Will resume automatically when the device reconnects.
+        </p>
+      )}
 
       {isFailed && active.errorMessage && (
         <p className="mt-3 rounded-[16px] bg-bg px-3 py-2 text-[12px] text-error">

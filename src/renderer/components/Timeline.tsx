@@ -44,9 +44,9 @@ function StatusLabel({
       );
     case 'paused':
       return (
-        <span className="inline-flex items-center gap-1 text-[12px] font-medium text-muted-text">
+        <span className="inline-flex items-center gap-1 text-[12px] font-medium text-ink">
           <Pause className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
-          Paused
+          Waiting for connection
         </span>
       );
     case 'incomplete':

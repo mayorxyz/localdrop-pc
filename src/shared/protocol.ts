@@ -1,4 +1,5 @@
 import { z } from 'zod';
+export { IPC_CHANNELS } from './ipc';
 
 /**
  * Shared localdrop LAN Protocol v1
@@ -19,6 +20,7 @@ export const STREAM_BUFFER_BYTES = 1024 * 1024; // 1 MB stream buffer (benchmark
 export const PROGRESS_EMIT_INTERVAL_MS = 250; // Max 4 UI progress updates per second
 export const REQUEST_TIMEOUT_MS = 60_000;
 export const STREAM_REQUEST_TIMEOUT_MS = 30_000; // Stream requests expire after 30s
+export const DISCONNECT_TOKEN_TTL_MS = 10 * 60 * 1000; // Keep token valid 10 minutes after disconnect
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap for large folder manifests
 
 export const DeviceTypeSchema = z.enum(['desktop', 'laptop', 'phone', 'tablet']);
@@ -193,6 +195,11 @@ export const CommitFileRequestSchema = z.object({
 });
 export type CommitFileRequest = z.infer<typeof CommitFileRequestSchema>;
 
+export const UploadStatusResponseSchema = z.object({
+  received: z.number().int().nonnegative(),
+});
+export type UploadStatusResponse = z.infer<typeof UploadStatusResponseSchema>;
+
 export const PeerDeviceSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -266,6 +273,8 @@ export interface SpeedSample {
 export interface SessionTransferEntry {
   id: string;
   sessionId: string;
+  /** Present on individual file rows; omitted on single folder rows */
+  fileId?: string;
   direction: TransferDirection;
   peerId: string;
   peerName: string;
@@ -277,6 +286,8 @@ export interface SessionTransferEntry {
   timeText: string;
   status: TransferStatus;
   folderName?: string;
+  /** Present on folder rows to show completed count out of files.length (e.g. 12 of 40) */
+  completedFilesCount?: number;
   files: FileMeta[];
   totalBytes: number;
   bytesTransferred: number;
@@ -356,10 +367,12 @@ export type IncomingDecision = z.infer<typeof IncomingDecisionSchema>;
 
 export const CancelTransferSchema = z.object({
   sessionId: SafeIdSchema,
+  fileId: SafeIdSchema.optional(),
 });
 
 export const RemoveIncompleteSchema = z.object({
   sessionId: SafeIdSchema,
+  fileId: SafeIdSchema.optional(),
 });
 
 /**
@@ -452,10 +465,22 @@ export interface StreamEvent {
   message?: string;
 }
 
+export interface TransferFileState {
+  fileId: string;
+  status: TransferStatus;
+  bytesTransferred: number;
+  speedMbps: number;
+  errorMessage?: string;
+  statusNote?: string;
+  hasIncompletePart?: boolean;
+  sha256?: string;
+}
+
 export interface TransferProgressEvent {
   type:
     | 'started'
     | 'progress'
+    | 'paused'
     | 'file-complete'
     | 'completed'
     | 'incomplete'
@@ -469,7 +494,9 @@ export interface TransferProgressEvent {
   peerIp: string;
   peerPort?: number;
   folderName?: string;
+  completedFilesCount?: number;
   files: FileMeta[];
+  fileStates?: TransferFileState[];
   currentFileIndex: number;
   totalBytes: number;
   bytesTransferred: number;
@@ -493,34 +520,7 @@ export interface AppBootstrap {
   downloadDirNotice?: string;
 }
 
-export const IPC_CHANNELS = {
-  bootstrap: 'localdrop:bootstrap',
-  connectByQr: 'localdrop:connect-by-qr',
-  rescanDiscovery: 'localdrop:rescan-discovery',
-  pickFiles: 'localdrop:pick-files',
-  pickFolder: 'localdrop:pick-folder',
-  pickMediaFile: 'localdrop:pick-media-file',
-  pickDirectory: 'localdrop:pick-directory',
-  inspectPaths: 'localdrop:inspect-paths',
-  sendFiles: 'localdrop:send-files',
-  cancelTransfer: 'localdrop:cancel-transfer',
-  removeIncomplete: 'localdrop:remove-incomplete',
-  respondIncoming: 'localdrop:respond-incoming',
-  startStream: 'localdrop:start-stream',
-  stopStream: 'localdrop:stop-stream',
-  respondIncomingStream: 'localdrop:respond-incoming-stream',
-  updateSettings: 'localdrop:update-settings',
-  checkFirewall: 'localdrop:check-firewall',
-  allowFirewall: 'localdrop:allow-firewall',
-  onDevicesUpdated: 'localdrop:event-devices-updated',
-  onIncomingRequest: 'localdrop:event-incoming-request',
-  onTransferEvent: 'localdrop:event-transfer',
-  onIncomingStreamRequest: 'localdrop:event-incoming-stream-request',
-  onStreamEvent: 'localdrop:event-stream',
-  onServerStatus: 'localdrop:event-server-status',
-  onDiscoveryStatus: 'localdrop:event-discovery-status',
-  onSaveLocationNotice: 'localdrop:event-save-location-notice',
-} as const;
+// IPC_CHANNELS re-exported from ./ipc at top of file
 
 /**
  * Typed bridge exposed to the renderer via contextBridge in Electron.
@@ -536,8 +536,8 @@ export interface LocalDropBridge {
   inspectPaths(paths: string[]): Promise<PickedLocalFile[]>;
   getPathForFile(file: File): string | null;
   sendFiles(input: SendFilesRequest): Promise<{ sessionId: string }>;
-  cancelTransfer(sessionId: string): Promise<void>;
-  removeIncomplete(sessionId: string): Promise<{ removedCount: number }>;
+  cancelTransfer(sessionId: string, fileId?: string): Promise<void>;
+  removeIncomplete(sessionId: string, fileId?: string): Promise<{ removedCount: number }>;
   respondIncoming(
     requestId: string,
     accepted: boolean,

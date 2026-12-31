@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import {
   APP_ID,
   CommitFileRequestSchema,
+  DISCONNECT_TOKEN_TTL_MS,
   DiscoveryPacketSchema,
   MAX_CONCURRENT_FILES,
   MAX_JSON_BODY_BYTES,
@@ -33,7 +34,9 @@ import {
   type PeerDevice,
   type StreamEvent,
   type TransferAcceptResponse,
+  type TransferFileState,
   type TransferProgressEvent,
+  type TransferStatus,
 } from '../shared/protocol';
 import { inferCategory, inferMimeFromName, sanitizeFileName } from '../shared/format';
 import {
@@ -88,11 +91,21 @@ interface ActiveReceiveSession {
   totalBytes: number;
   receivedByFile: Map<string, number>;
   completedFiles: Set<string>;
+  cancelledFiles: Set<string>;
+  cancelReasonByFile: Map<string, string>;
+  failedFiles: Map<string, string>;
+  speedByFile: Map<string, number>;
   inFlightCount: number;
+  inFlightFiles: Set<string>;
+  activeUploadByFile: Map<string, { req: http.IncomingMessage; stream: fs.WriteStream }>;
   activeStreams: Set<fs.WriteStream>;
   activeRequests: Set<http.IncomingMessage>;
   startedAtMs: number;
   lastProgressEmitMs: number;
+  lastActivityAtMs: number;
+  paused: boolean;
+  expired: boolean;
+  disconnectTimer: NodeJS.Timeout | null;
   cancelled: boolean;
   failed: boolean;
 }
@@ -153,6 +166,8 @@ export interface LocalDropServerOptions {
   onStatusChange?: (status: { listening: boolean; port: number; error?: string }) => void;
   /** Override 30s stream request expiry for automated tests */
   streamRequestTimeoutMs?: number;
+  /** Override 10-minute disconnect token expiry for automated tests */
+  disconnectTokenTtlMs?: number;
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
@@ -279,8 +294,11 @@ export class LocalDropServer {
   private readonly pendingStreams = new Map<string, PendingStreamDecision>();
   private readonly hostedStreams = new Map<string, HostedStream>();
   private readonly activeReceivedStreams = new Map<string, { streamId: string; peerIp: string; peerPort: number }>();
-  /** Tracks ONLY .part staging file paths for incomplete sessions */
-  private readonly incompleteParts = new Map<string, { downloadDir: string; partPaths: string[] }>();
+  /** Tracks ONLY .part staging file paths for incomplete sessions (sessionId -> fileId -> info) */
+  private readonly incompleteParts = new Map<
+    string,
+    Map<string, { downloadDir: string; partPath: string }>
+  >();
 
   constructor(private readonly options: LocalDropServerOptions) {}
 
@@ -468,42 +486,226 @@ export class LocalDropServer {
     return true;
   }
 
-  cancelLocalReceive(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
-    if (!session) return false;
-    session.cancelled = true;
-    this.abortSessionStreams(session);
-    const parts = this.collectSessionPartPaths(session);
-    if (parts.length > 0) {
-      this.incompleteParts.set(session.sessionId, {
-        downloadDir: session.downloadDir,
-        partPaths: parts,
+  private async abortUploadForFile(
+    session: ActiveReceiveSession,
+    fileId: string,
+    reason: string
+  ): Promise<void> {
+    const active = session.activeUploadByFile.get(fileId);
+    if (!active) return;
+    session.activeUploadByFile.delete(fileId);
+    session.activeRequests.delete(active.req);
+    session.activeStreams.delete(active.stream);
+    if (session.inFlightFiles.delete(fileId)) {
+      session.inFlightCount = Math.max(0, session.inFlightCount - 1);
+    }
+    active.req.destroy();
+    active.stream.destroy(new Error(reason));
+    await new Promise<void>((resolve) => {
+      if (active.stream.closed || active.stream.destroyed) {
+        resolve();
+        return;
+      }
+      const t = setTimeout(resolve, 250);
+      active.stream.once('close', () => {
+        clearTimeout(t);
+        resolve();
       });
+    });
+  }
+
+  private async cancelSessionFile(
+    session: ActiveReceiveSession,
+    fileId: string,
+    reason: string
+  ): Promise<boolean> {
+    const fileIdx = session.files.findIndex((f) => f.id === fileId);
+    if (fileIdx < 0) return false;
+    if (session.completedFiles.has(fileId)) return false;
+    if (session.cancelledFiles.has(fileId)) return true;
+
+    session.cancelledFiles.add(fileId);
+    session.cancelReasonByFile.set(fileId, reason);
+    session.pendingCommits.delete(fileId);
+    session.receivedByFile.set(fileId, 0);
+    session.speedByFile.set(fileId, 0);
+
+    await this.abortUploadForFile(session, fileId, reason);
+
+    const plan = session.filePlans.get(fileId);
+    if (plan) {
+      await removePartFilesOnly(session.downloadDir, [plan.partPath]);
+    }
+    const incompleteMap = this.incompleteParts.get(session.sessionId);
+    if (incompleteMap) {
+      incompleteMap.delete(fileId);
+      if (incompleteMap.size === 0) {
+        this.incompleteParts.delete(session.sessionId);
+      }
+    }
+
+    if (this.isSessionResolved(session)) {
+      await this.finishResolvedSession(session, fileIdx, reason);
+    } else {
       this.emitSessionEvent(
         session,
-        'incomplete',
-        0,
+        session.paused ? 'paused' : 'progress',
+        fileIdx,
         undefined,
-        'Cancelled on this device. Incomplete file saved.',
+        session.paused ? 'Connection lost. Waiting for connection…' : undefined,
+        session.paused ? 'Waiting for connection' : undefined,
+        session.paused
+      );
+    }
+    return true;
+  }
+
+  private isSessionResolved(session: ActiveReceiveSession): boolean {
+    return session.files.every(
+      (f) =>
+        session.completedFiles.has(f.id) ||
+        session.cancelledFiles.has(f.id) ||
+        session.failedFiles.has(f.id)
+    );
+  }
+
+  private async finishResolvedSession(
+    session: ActiveReceiveSession,
+    fileIdx: number,
+    lastReason?: string
+  ): Promise<void> {
+    this.clearDisconnectTimer(session);
+    const hasParts = (this.incompleteParts.get(session.sessionId)?.size ?? 0) > 0;
+    if (session.failedFiles.size > 0) {
+      const firstErr = Array.from(session.failedFiles.values())[0] ?? 'Transfer incomplete.';
+      this.emitSessionEvent(
+        session,
+        hasParts ? 'incomplete' : 'failed',
+        fileIdx,
         undefined,
-        true
+        firstErr,
+        undefined,
+        hasParts
+      );
+    } else if (session.completedFiles.size === 0) {
+      this.incompleteParts.delete(session.sessionId);
+      this.emitSessionEvent(
+        session,
+        'cancelled',
+        fileIdx,
+        undefined,
+        lastReason ?? 'Transfer cancelled.'
       );
     } else {
-      this.emitSessionEvent(session, 'cancelled', undefined, undefined, 'Cancelled on this device.');
+      const note =
+        session.alreadyExistsFileIds.length === session.files.length
+          ? 'Already exists'
+          : session.alreadyExistsFileIds.length > 0
+            ? `${session.alreadyExistsFileIds.length} already existed`
+            : session.skippedFileIds.length > 0
+              ? `${session.skippedFileIds.length} skipped`
+              : undefined;
+      this.incompleteParts.delete(session.sessionId);
+      this.emitSessionEvent(session, 'completed', fileIdx, undefined, undefined, note, false);
     }
+    this.removeSession(session);
+  }
+
+  async cancelLocalReceive(sessionId: string, fileId?: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (fileId) {
+      return this.cancelSessionFile(session, fileId, 'Cancelled on this device.');
+    }
+    session.cancelled = true;
+    for (const f of session.files) {
+      if (!session.completedFiles.has(f.id) && !session.failedFiles.has(f.id)) {
+        session.cancelledFiles.add(f.id);
+        session.cancelReasonByFile.set(f.id, 'Cancelled on this device.');
+      }
+    }
+    this.clearDisconnectTimer(session);
+    await this.abortSessionStreamsAndWait(session);
+    const parts = this.collectSessionPartPaths(session);
+    if (parts.length > 0) {
+      await removePartFilesOnly(session.downloadDir, parts);
+    }
+    this.incompleteParts.delete(session.sessionId);
+    this.emitSessionEvent(session, 'cancelled', undefined, undefined, 'Cancelled on this device.');
     this.removeSession(session);
     return true;
   }
 
-  async removeIncomplete(sessionId: string): Promise<{ removedCount: number }> {
-    const entry = this.incompleteParts.get(sessionId);
-    if (!entry) return { removedCount: 0 };
-    const removedCount = await removePartFilesOnly(entry.downloadDir, entry.partPaths);
+  async removeIncomplete(sessionId: string, fileId?: string): Promise<{ removedCount: number }> {
+    const entryMap = this.incompleteParts.get(sessionId);
+    if (!entryMap || entryMap.size === 0) return { removedCount: 0 };
+
+    if (fileId) {
+      const item = entryMap.get(fileId);
+      if (!item) return { removedCount: 0 };
+      const removedCount = await removePartFilesOnly(item.downloadDir, [item.partPath]);
+      entryMap.delete(fileId);
+      if (entryMap.size === 0) {
+        this.incompleteParts.delete(sessionId);
+      }
+      return { removedCount };
+    }
+
+    let removedCount = 0;
+    const byDir = new Map<string, string[]>();
+    for (const item of entryMap.values()) {
+      const list = byDir.get(item.downloadDir) ?? [];
+      list.push(item.partPath);
+      byDir.set(item.downloadDir, list);
+    }
+    for (const [downloadDir, partPaths] of byDir) {
+      removedCount += await removePartFilesOnly(downloadDir, partPaths);
+    }
     this.incompleteParts.delete(sessionId);
     return { removedCount };
   }
 
+  private clearDisconnectTimer(session: ActiveReceiveSession): void {
+    if (session.disconnectTimer) {
+      clearTimeout(session.disconnectTimer);
+      session.disconnectTimer = null;
+    }
+  }
+
+  private scheduleDisconnectExpiry(session: ActiveReceiveSession): void {
+    this.clearDisconnectTimer(session);
+    if (session.cancelled || session.failed || session.expired) return;
+    const ttlMs = this.options.disconnectTokenTtlMs ?? DISCONNECT_TOKEN_TTL_MS;
+    session.disconnectTimer = setTimeout(() => {
+      void this.expirePausedSession(session);
+    }, ttlMs);
+  }
+
+  private async expirePausedSession(session: ActiveReceiveSession): Promise<void> {
+    if (session.cancelled || session.failed || session.expired) return;
+    if (!this.sessions.has(session.sessionId)) return;
+    session.expired = true;
+    session.disconnectTimer = null;
+    await this.abortSessionStreamsAndWait(session);
+    const parts = this.collectSessionPartPaths(session);
+    if (parts.length > 0) {
+      await removePartFilesOnly(session.downloadDir, parts);
+    }
+    this.incompleteParts.delete(session.sessionId);
+    this.emitSessionEvent(
+      session,
+      'failed',
+      0,
+      undefined,
+      'Transfer paused too long and expired after 10 minutes. Partial files removed.',
+      undefined,
+      false
+    );
+    this.removeSession(session);
+  }
+
   private removeSession(session: ActiveReceiveSession): void {
+    this.clearDisconnectTimer(session);
     this.sessions.delete(session.sessionId);
     this.sessionsByToken.delete(session.tokenHex);
   }
@@ -513,6 +715,7 @@ export class LocalDropServer {
     const key = hashToken(rawToken).toString('hex');
     const session = this.sessionsByToken.get(key);
     if (!session) return null;
+    if (session.cancelled || session.expired) return null;
     return tokenHashesEqual(rawToken, session.tokenHash) ? session : null;
   }
 
@@ -527,6 +730,7 @@ export class LocalDropServer {
   }
 
   private abortSessionStreams(session: ActiveReceiveSession): void {
+    this.clearDisconnectTimer(session);
     for (const stream of session.activeStreams) {
       stream.destroy(new Error('Transfer cancelled.'));
     }
@@ -535,12 +739,112 @@ export class LocalDropServer {
     }
     session.activeStreams.clear();
     session.activeRequests.clear();
+    session.activeUploadByFile.clear();
+    session.inFlightFiles.clear();
+  }
+
+  private async abortSessionStreamsAndWait(session: ActiveReceiveSession): Promise<void> {
+    const streams = Array.from(session.activeStreams);
+    this.abortSessionStreams(session);
+    await Promise.all(
+      streams.map(
+        (s) =>
+          new Promise<void>((resolve) => {
+            if (s.closed || s.destroyed) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(resolve, 250);
+            s.once('close', () => {
+              clearTimeout(t);
+              resolve();
+            });
+          })
+      )
+    );
   }
 
   private sumReceived(session: ActiveReceiveSession): number {
     let total = 0;
     for (const bytes of session.receivedByFile.values()) total += bytes;
     return total;
+  }
+
+  private buildFileStates(session: ActiveReceiveSession): TransferFileState[] {
+    const incompleteForSession = this.incompleteParts.get(session.sessionId);
+    return session.files.map((file) => {
+      const received = session.receivedByFile.get(file.id) ?? 0;
+      if (session.completedFiles.has(file.id)) {
+        const isAlready = session.alreadyExistsFileIds.includes(file.id);
+        const isSkipped = !isAlready && session.skippedFileIds.includes(file.id);
+        return {
+          fileId: file.id,
+          status: 'completed' as TransferStatus,
+          bytesTransferred: file.size,
+          speedMbps: isAlready || isSkipped ? 0 : (session.speedByFile.get(file.id) ?? 0),
+          statusNote: isAlready ? 'Already exists' : isSkipped ? 'Skipped' : undefined,
+          sha256: file.sha256,
+        };
+      }
+      if (session.cancelledFiles.has(file.id) || session.cancelled) {
+        return {
+          fileId: file.id,
+          status: 'cancelled' as TransferStatus,
+          bytesTransferred: 0,
+          speedMbps: 0,
+          errorMessage: session.cancelReasonByFile.get(file.id) ?? 'Transfer cancelled.',
+        };
+      }
+      const fileFailMsg = session.failedFiles.get(file.id);
+      if (fileFailMsg || session.failed) {
+        const plan = session.filePlans.get(file.id);
+        const hasPart =
+          Boolean(incompleteForSession?.has(file.id)) ||
+          Boolean(plan && fs.existsSync(plan.partPath));
+        return {
+          fileId: file.id,
+          status: (hasPart ? 'incomplete' : 'failed') as TransferStatus,
+          bytesTransferred: received,
+          speedMbps: 0,
+          errorMessage: fileFailMsg ?? 'Transfer failed.',
+          hasIncompletePart: hasPart,
+        };
+      }
+      if (session.expired) {
+        return {
+          fileId: file.id,
+          status: 'failed' as TransferStatus,
+          bytesTransferred: 0,
+          speedMbps: 0,
+          errorMessage: 'Transfer paused too long and expired after 10 minutes. Partial files removed.',
+          hasIncompletePart: false,
+        };
+      }
+      if (session.paused) {
+        return {
+          fileId: file.id,
+          status: 'paused' as TransferStatus,
+          bytesTransferred: received,
+          speedMbps: 0,
+          statusNote: 'Waiting for connection',
+          hasIncompletePart: true,
+        };
+      }
+      if (session.inFlightFiles.has(file.id)) {
+        return {
+          fileId: file.id,
+          status: 'sending' as TransferStatus,
+          bytesTransferred: received,
+          speedMbps: session.speedByFile.get(file.id) ?? 0,
+        };
+      }
+      return {
+        fileId: file.id,
+        status: 'pending' as TransferStatus,
+        bytesTransferred: received,
+        speedMbps: 0,
+      };
+    });
   }
 
   private emitSessionEvent(
@@ -555,7 +859,11 @@ export class LocalDropServer {
     const bytesTransferred = this.sumReceived(session);
     const elapsedSec = Math.max(0.1, (Date.now() - session.startedAtMs) / 1000);
     const speedMbps =
-      type === 'completed' || type === 'incomplete' || type === 'failed' || type === 'cancelled'
+      type === 'completed' ||
+      type === 'incomplete' ||
+      type === 'failed' ||
+      type === 'cancelled' ||
+      type === 'paused'
         ? 0
         : Number((bytesTransferred / (1024 * 1024) / elapsedSec).toFixed(1));
     const remaining = Math.max(0, session.totalBytes - bytesTransferred);
@@ -570,7 +878,9 @@ export class LocalDropServer {
       peerType: session.senderType,
       peerIp: session.senderIp,
       folderName: session.folderName,
+      completedFilesCount: session.completedFiles.size,
       files: session.files,
+      fileStates: this.buildFileStates(session),
       currentFileIndex,
       totalBytes: session.totalBytes,
       bytesTransferred,
@@ -633,11 +943,18 @@ export class LocalDropServer {
       return;
     }
 
-    // POST /upload?token=&fileId= -> raw file stream upload
+    // GET /upload-status?token=&fileId= -> returns { received } for auto-resume
+    if (method === 'GET' && pathname === '/upload-status') {
+      await this.handleUploadStatus(res, searchParams.get('token'), searchParams.get('fileId') ?? '');
+      return;
+    }
+
+    // POST /upload?token=&fileId=&offset= -> raw file stream upload (supports append resume)
     if (method === 'POST' && pathname === '/upload') {
       const token = searchParams.get('token');
       const fileId = searchParams.get('fileId') ?? '';
-      await this.handleFileUpload(req, res, token, fileId);
+      const offsetParam = searchParams.get('offset');
+      await this.handleFileUpload(req, res, token, fileId, offsetParam);
       return;
     }
 
@@ -649,9 +966,9 @@ export class LocalDropServer {
       return;
     }
 
-    // POST /cancel?token= -> cancel active transfer session
+    // POST /cancel?token=&fileId= -> cancel active transfer session (or single fileId) and delete .part files
     if (method === 'POST' && pathname === '/cancel') {
-      this.handleCancel(res, searchParams.get('token'));
+      await this.handleCancel(res, searchParams.get('token'), searchParams.get('fileId'));
       return;
     }
 
@@ -1260,11 +1577,21 @@ export class LocalDropServer {
       totalBytes: incoming.totalBytes,
       receivedByFile,
       completedFiles: new Set(skippedFileIds),
+      cancelledFiles: new Set(),
+      cancelReasonByFile: new Map(),
+      failedFiles: new Map(),
+      speedByFile: new Map(),
       inFlightCount: 0,
+      inFlightFiles: new Set(),
+      activeUploadByFile: new Map(),
       activeStreams: new Set(),
       activeRequests: new Set(),
       startedAtMs: Date.now(),
       lastProgressEmitMs: Date.now(),
+      lastActivityAtMs: Date.now(),
+      paused: false,
+      expired: false,
+      disconnectTimer: null,
       cancelled: false,
       failed: false,
     };
@@ -1294,42 +1621,120 @@ export class LocalDropServer {
     sendJson(res, 200, response);
   }
 
-  private handleCancel(res: http.ServerResponse, token: string | null): void {
+  private async handleCancel(
+    res: http.ServerResponse,
+    token: string | null,
+    rawFileId: string | null = null
+  ): Promise<void> {
     const session = this.findSessionByToken(token);
     if (!session) {
       sendJson(res, 401, { error: 'Invalid or missing session token.' });
       return;
     }
 
+    if (rawFileId !== null && rawFileId !== '') {
+      const fidOk = SafeIdSchema.safeParse(rawFileId);
+      if (!fidOk.success) {
+        sendJson(res, 400, { error: 'Invalid file identifier.' });
+        return;
+      }
+      const exists = session.files.some((f) => f.id === fidOk.data);
+      if (!exists) {
+        sendJson(res, 404, { error: 'File does not belong to this session.' });
+        return;
+      }
+      await this.cancelSessionFile(session, fidOk.data, 'Cancelled by sender.');
+      sendJson(res, 200, { cancelled: true, fileId: fidOk.data });
+      return;
+    }
+
     session.cancelled = true;
-    this.abortSessionStreams(session);
+    for (const f of session.files) {
+      if (!session.completedFiles.has(f.id) && !session.failedFiles.has(f.id)) {
+        session.cancelledFiles.add(f.id);
+        session.cancelReasonByFile.set(f.id, 'Cancelled by sender.');
+      }
+    }
+    this.clearDisconnectTimer(session);
+    await this.abortSessionStreamsAndWait(session);
     const parts = this.collectSessionPartPaths(session);
     if (parts.length > 0) {
-      this.incompleteParts.set(session.sessionId, {
-        downloadDir: session.downloadDir,
-        partPaths: parts,
-      });
-      this.emitSessionEvent(
-        session,
-        'incomplete',
-        0,
-        undefined,
-        'Cancelled by sender. Incomplete file saved.',
-        undefined,
-        true
-      );
-    } else {
-      this.emitSessionEvent(session, 'cancelled', 0, undefined, 'Cancelled by sender.');
+      await removePartFilesOnly(session.downloadDir, parts);
     }
+    this.incompleteParts.delete(session.sessionId);
+    this.emitSessionEvent(session, 'cancelled', 0, undefined, 'Cancelled by sender.');
     this.removeSession(session);
     sendJson(res, 200, { cancelled: true });
+  }
+
+  private async handleUploadStatus(
+    res: http.ServerResponse,
+    rawToken: string | null,
+    rawFileId: string
+  ): Promise<void> {
+    const session = this.findSessionByToken(rawToken);
+    if (!session) {
+      sendJson(res, 401, { error: 'Invalid or expired session token.' });
+      return;
+    }
+
+    const fidOk = SafeIdSchema.safeParse(rawFileId);
+    if (!fidOk.success) {
+      sendJson(res, 400, { error: 'Invalid file identifier.' });
+      return;
+    }
+
+    const fileMeta = session.files.find((f) => f.id === fidOk.data);
+    if (!fileMeta) {
+      sendJson(res, 404, { error: 'File does not belong to this session.' });
+      return;
+    }
+
+    if (session.cancelledFiles.has(fidOk.data)) {
+      sendJson(res, 409, { error: 'File transfer was cancelled.' });
+      return;
+    }
+
+    session.lastActivityAtMs = Date.now();
+    if (session.paused && session.inFlightCount === 0) {
+      // Refresh the 10-minute deadline while reconnecting
+      this.scheduleDisconnectExpiry(session);
+    }
+
+    if (session.completedFiles.has(fidOk.data)) {
+      sendJson(res, 200, { received: fileMeta.size });
+      return;
+    }
+
+    const plan = session.filePlans.get(fidOk.data);
+    if (!plan) {
+      sendJson(res, 200, { received: 0 });
+      return;
+    }
+
+    let received = 0;
+    try {
+      const stat = await fs.promises.stat(plan.partPath);
+      if (stat.isFile() && stat.size > 0) {
+        received = Math.min(stat.size, fileMeta.size);
+      }
+    } catch {
+      received = 0;
+    }
+
+    plan.resumeOffset = received;
+    if (received > 0) {
+      session.receivedByFile.set(fileMeta.id, received);
+    }
+    sendJson(res, 200, { received });
   }
 
   private async handleFileUpload(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     rawToken: string | null,
-    rawFileId: string
+    rawFileId: string,
+    rawOffsetParam: string | null = null
   ): Promise<void> {
     const session = this.findSessionByToken(rawToken);
     if (!session) {
@@ -1343,14 +1748,19 @@ export class LocalDropServer {
       return;
     }
 
-    if (session.cancelled) {
-      sendJson(res, 409, { error: 'Transfer session was cancelled.' });
+    if (session.cancelled || session.expired) {
+      sendJson(res, 409, { error: 'Transfer session is no longer active.' });
       return;
     }
 
     const fileIndex = session.files.findIndex((f) => f.id === fidOk.data);
     if (fileIndex < 0) {
       sendJson(res, 404, { error: 'File does not belong to this session.' });
+      return;
+    }
+
+    if (session.cancelledFiles.has(fidOk.data)) {
+      sendJson(res, 409, { error: 'File transfer was cancelled.' });
       return;
     }
 
@@ -1365,19 +1775,74 @@ export class LocalDropServer {
       return;
     }
 
+    // If a stalled previous upload socket for the same fileId hasn't closed yet on fast reconnect, tear it down first
+    const priorUpload = session.activeUploadByFile.get(fidOk.data);
+    if (priorUpload) {
+      priorUpload.req.destroy();
+      priorUpload.stream.destroy();
+      await new Promise<void>((resolve) => {
+        if (priorUpload.stream.closed || priorUpload.stream.destroyed) {
+          resolve();
+          return;
+        }
+        const t = setTimeout(resolve, 250);
+        priorUpload.stream.once('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+
     if (session.inFlightCount >= MAX_CONCURRENT_FILES) {
       sendJson(res, 429, { error: `Maximum ${MAX_CONCURRENT_FILES} concurrent file streams.` });
       return;
     }
 
     const fileMeta = session.files[fileIndex];
+    let parsedQueryOffset: number | null = null;
+    if (rawOffsetParam !== null) {
+      const n = Number(rawOffsetParam);
+      if (!Number.isSafeInteger(n) || n < 0 || n > fileMeta.size) {
+        sendJson(res, 400, { error: 'Invalid upload resume offset.' });
+        return;
+      }
+      parsedQueryOffset = n;
+    }
+
     const requestedStart = parseContentRangeStart(
       typeof req.headers['content-range'] === 'string'
         ? req.headers['content-range']
         : undefined
     );
+
     const startOffset =
-      plan.resumeOffset > 0 && requestedStart === plan.resumeOffset ? plan.resumeOffset : 0;
+      parsedQueryOffset !== null
+        ? parsedQueryOffset
+        : plan.resumeOffset > 0 && requestedStart === plan.resumeOffset
+          ? plan.resumeOffset
+          : 0;
+
+    if (startOffset > 0) {
+      try {
+        const partStat = await fs.promises.stat(plan.partPath);
+        if (!partStat.isFile() || partStat.size < startOffset) {
+          sendJson(res, 409, { error: 'Cannot resume: .part file is smaller than requested offset.' });
+          return;
+        }
+      } catch {
+        sendJson(res, 409, { error: 'Cannot resume: .part file not found.' });
+        return;
+      }
+    }
+
+    // Active upload cancels pause state and clears the 10-minute disconnect timer
+    this.clearDisconnectTimer(session);
+    const wasPaused = session.paused;
+    session.paused = false;
+    session.lastActivityAtMs = Date.now();
+    if (wasPaused) {
+      this.emitSessionEvent(session, 'progress', fileIndex);
+    }
 
     const deferCommit = req.headers['x-localdrop-defer-commit'] === '1';
     const settings = this.options.getSettings();
@@ -1425,14 +1890,17 @@ export class LocalDropServer {
     });
 
     session.inFlightCount += 1;
+    session.inFlightFiles.add(fidOk.data);
     session.activeStreams.add(writeStream);
     session.activeRequests.add(req);
+    session.activeUploadByFile.set(fidOk.data, { req, stream: writeStream });
 
+    const fileStartedAtMs = Date.now();
     let fileBytesWritten = startOffset;
     const meter = new Transform({
       highWaterMark: bufferSize,
       transform: (chunk: Buffer, _encoding, callback) => {
-        if (session.cancelled) {
+        if (session.cancelled || session.expired || session.cancelledFiles.has(fileMeta.id)) {
           callback(new Error('Transfer cancelled.'));
           return;
         }
@@ -1443,6 +1911,11 @@ export class LocalDropServer {
         }
         hasher?.update(chunk);
         session.receivedByFile.set(fileMeta.id, fileBytesWritten);
+        const fileElapsedSec = Math.max(0.05, (Date.now() - fileStartedAtMs) / 1000);
+        const fileMbps = Number(
+          ((fileBytesWritten - startOffset) / (1024 * 1024) / fileElapsedSec).toFixed(1)
+        );
+        session.speedByFile.set(fileMeta.id, fileMbps);
 
         const now = Date.now();
         if (now - session.lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
@@ -1453,21 +1926,58 @@ export class LocalDropServer {
       },
     });
 
+    let freedInFinally = false;
+    const releaseUploadSlot = () => {
+      if (freedInFinally) return;
+      freedInFinally = true;
+      session.inFlightCount = Math.max(0, session.inFlightCount - 1);
+      session.inFlightFiles.delete(fidOk.data);
+      session.activeStreams.delete(writeStream);
+      session.activeRequests.delete(req);
+      const current = session.activeUploadByFile.get(fidOk.data);
+      if (current?.stream === writeStream) {
+        session.activeUploadByFile.delete(fidOk.data);
+      }
+    };
+
     try {
       await pipeline(req, meter, writeStream);
 
+      if (session.cancelled || session.cancelledFiles.has(fileMeta.id)) {
+        releaseUploadSlot();
+        if (!res.headersSent) {
+          sendJson(res, 409, { error: 'File transfer was cancelled.' });
+        }
+        return;
+      }
+
       if (fileBytesWritten !== fileMeta.size) {
-        this.markSessionIncomplete(
-          session,
-          fileIndex,
-          `Incomplete upload (${fileBytesWritten} of ${fileMeta.size} bytes).`
-        );
-        sendJson(res, 422, {
-          error: 'Uploaded byte count did not match expected file size.',
+        releaseUploadSlot();
+        await this.pauseSessionOnDisconnect(session, fileIndex, fileMeta.id, plan, writeStream);
+        sendJson(res, 499, {
+          error: 'Upload paused before full file was received. .part file retained.',
           bytesReceived: fileBytesWritten,
         });
         return;
       }
+
+      // Verify final size on disk before renaming or committing
+      const diskStat = await fs.promises.stat(plan.partPath).catch(() => null);
+      if (!diskStat || !diskStat.isFile() || diskStat.size !== fileMeta.size) {
+        releaseUploadSlot();
+        await this.pauseSessionOnDisconnect(session, fileIndex, fileMeta.id, plan, writeStream);
+        sendJson(res, 422, {
+          error: 'Staged .part file size did not match expected file size.',
+          bytesReceived: diskStat?.size ?? 0,
+        });
+        return;
+      }
+
+      const fileElapsedSec = Math.max(0.05, (Date.now() - fileStartedAtMs) / 1000);
+      session.speedByFile.set(
+        fileMeta.id,
+        Number(((fileBytesWritten - startOffset) / (1024 * 1024) / fileElapsedSec).toFixed(1))
+      );
 
       const digest = hasher?.digest('hex');
       session.receivedByFile.set(fileMeta.id, fileBytesWritten);
@@ -1480,6 +1990,7 @@ export class LocalDropServer {
           actualSha256: digest,
           bytesReceived: fileBytesWritten,
         });
+        releaseUploadSlot();
         sendJson(res, 200, {
           ok: true,
           pendingCommit: true,
@@ -1492,16 +2003,19 @@ export class LocalDropServer {
 
       // Immediate finalize for minimal localdrop clients without commit step
       if (fileMeta.sha256 && digest && digest.toLowerCase() !== fileMeta.sha256.toLowerCase()) {
+        releaseUploadSlot();
         this.markSessionIncomplete(
           session,
           fileIndex,
-          'Checksum mismatch. Existing file kept untouched.'
+          'Checksum mismatch. Existing file kept untouched.',
+          fileMeta.id
         );
         sendJson(res, 422, { error: 'SHA-256 checksum mismatch.' });
         return;
       }
 
       await safeAtomicReplace(session.downloadDir, plan.partPath, plan.finalPath);
+      releaseUploadSlot();
       this.finalizeFileSuccess(session, fileIndex, fileMeta, digest);
 
       sendJson(res, 200, {
@@ -1512,22 +2026,25 @@ export class LocalDropServer {
         bytesReceived: fileBytesWritten,
         sha256: digest,
       });
-    } catch (err) {
+    } catch {
       writeStream.destroy();
-      if (!session.cancelled && !session.failed) {
-        const msg = err instanceof Error ? err.message : 'File upload stream interrupted.';
-        this.markSessionIncomplete(session, fileIndex, msg);
+      releaseUploadSlot();
+
+      const fileCancelled = session.cancelledFiles.has(fileMeta.id);
+      if (!session.cancelled && !session.expired && !session.failed && !fileCancelled) {
+        await this.pauseSessionOnDisconnect(session, fileIndex, fileMeta.id, plan, writeStream);
       }
 
       if (!res.headersSent) {
-        sendJson(res, session.cancelled ? 409 : 500, {
-          error: session.cancelled ? 'Transfer cancelled.' : 'Stream failed. .part file retained.',
+        sendJson(res, session.cancelled || fileCancelled ? 409 : 499, {
+          error:
+            session.cancelled || fileCancelled
+              ? 'Transfer cancelled.'
+              : 'Connection lost. Waiting for reconnect; .part file retained.',
         });
       }
     } finally {
-      session.inFlightCount = Math.max(0, session.inFlightCount - 1);
-      session.activeStreams.delete(writeStream);
-      session.activeRequests.delete(req);
+      releaseUploadSlot();
     }
   }
 
@@ -1546,6 +2063,11 @@ export class LocalDropServer {
     const fidOk = SafeIdSchema.safeParse(rawFileId);
     if (!fidOk.success) {
       sendJson(res, 400, { error: 'Invalid file identifier.' });
+      return;
+    }
+
+    if (session.cancelledFiles.has(fidOk.data)) {
+      sendJson(res, 409, { error: 'File transfer was cancelled.' });
       return;
     }
 
@@ -1578,13 +2100,14 @@ export class LocalDropServer {
         this.markSessionIncomplete(
           session,
           fileIndex,
-          'Staged file size mismatch. Existing file kept untouched.'
+          'Staged file size mismatch. Existing file kept untouched.',
+          fileMeta.id
         );
         sendJson(res, 422, { error: 'Staged file size does not match expected size.' });
         return;
       }
     } catch {
-      this.markSessionIncomplete(session, fileIndex, 'Staged .part file missing.');
+      this.markSessionIncomplete(session, fileIndex, 'Staged .part file missing.', fileMeta.id);
       sendJson(res, 422, { error: 'Staged .part file missing.' });
       return;
     }
@@ -1595,7 +2118,12 @@ export class LocalDropServer {
       try {
         actualSha = await computeFileSha256(pending.partPath);
       } catch {
-        this.markSessionIncomplete(session, fileIndex, 'Failed to verify staged file checksum.');
+        this.markSessionIncomplete(
+          session,
+          fileIndex,
+          'Failed to verify staged file checksum.',
+          fileMeta.id
+        );
         sendJson(res, 500, { error: 'Checksum verification failed.' });
         return;
       }
@@ -1605,7 +2133,8 @@ export class LocalDropServer {
       this.markSessionIncomplete(
         session,
         fileIndex,
-        'SHA-256 mismatch. Existing file kept untouched.'
+        'SHA-256 mismatch. Existing file kept untouched.',
+        fileMeta.id
       );
       sendJson(res, 422, {
         error: 'SHA-256 checksum mismatch. Existing file kept untouched.',
@@ -1617,7 +2146,7 @@ export class LocalDropServer {
       await safeAtomicReplace(session.downloadDir, pending.partPath, pending.finalPath);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to finalize received file.';
-      this.markSessionIncomplete(session, fileIndex, msg);
+      this.markSessionIncomplete(session, fileIndex, msg, fileMeta.id);
       sendJson(res, 500, { error: msg });
       return;
     }
@@ -1647,54 +2176,123 @@ export class LocalDropServer {
       fileMeta.sha256 = digest;
     }
 
-    if (session.completedFiles.size >= session.files.length) {
-      const note =
-        session.alreadyExistsFileIds.length === session.files.length
-          ? 'Already exists'
-          : session.alreadyExistsFileIds.length > 0
-            ? `${session.alreadyExistsFileIds.length} already existed`
-            : session.skippedFileIds.length > 0
-              ? `${session.skippedFileIds.length} skipped`
-              : undefined;
-      this.emitSessionEvent(session, 'completed', fileIndex, undefined, undefined, note, false);
-      this.incompleteParts.delete(session.sessionId);
-      this.removeSession(session);
+    if (this.isSessionResolved(session)) {
+      void this.finishResolvedSession(session, fileIndex);
     } else {
-      const now = Date.now();
-      if (now - session.lastProgressEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-        session.lastProgressEmitMs = now;
-        this.emitSessionEvent(
-          session,
-          'file-complete',
-          fileIndex,
-          digest ? { fileId: fileMeta.id, sha256: digest } : undefined
-        );
+      session.lastProgressEmitMs = Date.now();
+      this.emitSessionEvent(
+        session,
+        'file-complete',
+        fileIndex,
+        digest ? { fileId: fileMeta.id, sha256: digest } : undefined
+      );
+    }
+  }
+
+  private async pauseSessionOnDisconnect(
+    session: ActiveReceiveSession,
+    fileIndex: number,
+    fileId: string,
+    plan: PlannedFileTransfer,
+    writeStream: fs.WriteStream
+  ): Promise<void> {
+    if (session.cancelled || session.expired || session.failed) return;
+
+    await new Promise<void>((resolve) => {
+      if (writeStream.closed || writeStream.destroyed) {
+        resolve();
+        return;
       }
+      const t = setTimeout(resolve, 250);
+      writeStream.once('close', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const fileMeta = session.files[fileIndex];
+    try {
+      const stat = await fs.promises.stat(plan.partPath);
+      if (stat.isFile()) {
+        const diskBytes = fileMeta ? Math.min(stat.size, fileMeta.size) : stat.size;
+        plan.resumeOffset = diskBytes;
+        session.receivedByFile.set(fileId, diskBytes);
+      }
+    } catch {
+      // .part may not exist if disconnect happened before first byte
+    }
+
+    const wasPaused = session.paused;
+    session.paused = true;
+    session.lastActivityAtMs = Date.now();
+    if (session.inFlightCount === 0) {
+      this.scheduleDisconnectExpiry(session);
+    }
+    if (!wasPaused) {
+      this.emitSessionEvent(
+        session,
+        'paused',
+        fileIndex,
+        undefined,
+        'Connection lost. Waiting for connection…',
+        'Waiting for connection',
+        true
+      );
     }
   }
 
   private markSessionIncomplete(
     session: ActiveReceiveSession,
     fileIndex: number,
-    message: string
+    message: string,
+    fileId?: string
   ): void {
     if (session.failed) return;
+
+    // For multi-file non-folder transfers, isolate per-file failure so sibling files keep completing
+    if (fileId && !session.folderName && session.files.length > 1) {
+      session.failedFiles.set(fileId, message);
+      session.speedByFile.set(fileId, 0);
+      session.pendingCommits.delete(fileId);
+      const plan = session.filePlans.get(fileId);
+      if (plan && fs.existsSync(plan.partPath)) {
+        const entryMap = this.incompleteParts.get(session.sessionId) ?? new Map();
+        entryMap.set(fileId, { downloadDir: session.downloadDir, partPath: plan.partPath });
+        this.incompleteParts.set(session.sessionId, entryMap);
+      }
+      if (this.isSessionResolved(session)) {
+        void this.finishResolvedSession(session, fileIndex);
+      } else {
+        this.emitSessionEvent(session, 'progress', fileIndex);
+      }
+      return;
+    }
+
     session.failed = true;
-    const parts = this.collectSessionPartPaths(session);
-    if (parts.length > 0) {
-      this.incompleteParts.set(session.sessionId, {
-        downloadDir: session.downloadDir,
-        partPaths: parts,
-      });
+    if (fileId) {
+      session.failedFiles.set(fileId, message);
+    }
+    const entryMap = new Map<string, { downloadDir: string; partPath: string }>();
+    for (const plan of session.filePlans.values()) {
+      if (
+        !session.completedFiles.has(plan.fileId) &&
+        !session.cancelledFiles.has(plan.fileId) &&
+        fs.existsSync(plan.partPath)
+      ) {
+        entryMap.set(plan.fileId, { downloadDir: session.downloadDir, partPath: plan.partPath });
+      }
+    }
+    if (entryMap.size > 0) {
+      this.incompleteParts.set(session.sessionId, entryMap);
     }
     this.emitSessionEvent(
       session,
-      parts.length > 0 ? 'incomplete' : 'failed',
+      entryMap.size > 0 ? 'incomplete' : 'failed',
       fileIndex,
       undefined,
       message,
       undefined,
-      parts.length > 0
+      entryMap.size > 0
     );
     this.removeSession(session);
   }
