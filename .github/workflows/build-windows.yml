@@ -48,7 +48,6 @@ jobs:
       - name: Smoke-test unpacked and installed Windows builds (preload & bridge check)
         shell: pwsh
         run: |
-          $version = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
           $tempProfile = Join-Path $env:RUNNER_TEMP "localdrop-smoke-profile"
 
           Write-Host "1/2 Testing unpacked packaged app (win-unpacked\LocalDrop.exe --smoke-test)..."
@@ -63,7 +62,7 @@ jobs:
 
           Write-Host "2/2 Testing silent NSIS installer + installed LocalDrop.exe..."
           $instDir = Join-Path $env:RUNNER_TEMP "localdrop-installed-test"
-          $pInst = Start-Process -FilePath "dist-electron\LocalDrop-Setup-$version.exe" `
+          $pInst = Start-Process -FilePath "dist-electron\LocalDrop.exe" `
             -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
           if ($pInst.ExitCode -ne 0) {
             throw "Silent NSIS installer failed with exit code $($pInst.ExitCode)"
@@ -89,8 +88,7 @@ jobs:
       - name: Verify installer executable exists
         shell: pwsh
         run: |
-          $version = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
-          $name = "LocalDrop-Setup-$version.exe"
+          $name = "LocalDrop.exe"
           $fullPath = Join-Path "dist-electron" $name
           if (Test-Path -Path $fullPath -PathType Leaf) {
             $item = Get-Item -Path $fullPath
@@ -105,5 +103,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LocalDrop-Windows
-          path: dist-electron/LocalDrop-Setup-*.exe
+          path: dist-electron/LocalDrop.exe
           if-no-files-found: error

@@ -15,7 +15,7 @@ win:
       arch:
         - x64
 nsis:
-  artifactName: '${productName}-Setup-${version}.${ext}'
+  artifactName: 'LocalDrop.${ext}'
   oneClick: false
   perMachine: true
   allowElevation: true
