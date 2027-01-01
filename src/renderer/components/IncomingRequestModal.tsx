@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ShieldAlert, X } from 'lucide-react';
+import { Check, MessageSquare, ShieldAlert, X } from 'lucide-react';
 import { formatBytes } from '../../shared/format';
 import type { DuplicatePolicy } from '../../shared/protocol';
 import { useLocalDropStore } from '../store/useLocalDropStore';
@@ -48,6 +48,8 @@ export function IncomingRequestModal() {
     duplicates.length > 0 &&
     duplicates.length === request.files.length &&
     nonIdenticalDuplicates.length === 0;
+  const isAllText = request.files.length > 0 && request.files.every((f) => f.kind === 'text');
+  const hasAnyText = request.files.some((f) => f.kind === 'text');
 
   const handleSelectPolicy = (fileId: string, policy: DuplicatePolicy) => {
     setDecisions((prev) => {
@@ -81,7 +83,9 @@ export function IncomingRequestModal() {
         <div className="flex items-center gap-4">
           <DeviceAvatar type={request.senderType} name={request.senderName} size="md" />
           <div className="min-w-0">
-            <span className="text-[12px] text-muted-text">Incoming transfer</span>
+            <span className="text-[12px] text-muted-text">
+              {isAllText ? 'Incoming text message' : 'Incoming transfer'}
+            </span>
             <h2
               id="incoming-req-title"
               className="truncate text-[22px] font-medium leading-tight text-ink"
@@ -96,11 +100,13 @@ export function IncomingRequestModal() {
 
         <div className="mt-5 rounded-[20px] bg-surface p-4">
           <div className="mb-2.5 text-[12px] text-muted-text">
-            {request.folderName
-              ? `Folder · ${request.files.length} ${request.files.length === 1 ? 'file' : 'files'} requested`
-              : `${request.files.length} ${request.files.length === 1 ? 'file' : 'files'} requested`}
+            {isAllText
+              ? 'Text message'
+              : request.folderName
+                ? `Folder · ${request.files.length} ${request.files.length === 1 ? 'file' : 'files'} requested`
+                : `${request.files.length} ${request.files.length === 1 ? 'file' : 'files'} requested`}
           </div>
-          {request.folderName ? (
+          {request.folderName && !isAllText ? (
             <FileChip
               files={request.files}
               folderName={request.folderName}
@@ -108,12 +114,36 @@ export function IncomingRequestModal() {
             />
           ) : (
             <ul className="space-y-2">
-              {request.files.map((file) => (
-                <li key={file.id}>
-                  <FileChip files={[file]} totalBytes={file.size} />
-                </li>
-              ))}
+              {request.files.map((file) =>
+                file.kind === 'text' ? (
+                  <li
+                    key={file.id}
+                    className="flex items-center gap-3 rounded-[14px] bg-bg px-3.5 py-3"
+                  >
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-surface text-ink">
+                      <MessageSquare className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[14px] font-medium text-ink">
+                        {file.name}
+                      </div>
+                      <div className="text-[12px] text-muted-text tabular-nums">
+                        {formatBytes(file.size)} · Plain text
+                      </div>
+                    </div>
+                  </li>
+                ) : (
+                  <li key={file.id}>
+                    <FileChip files={[file]} totalBytes={file.size} />
+                  </li>
+                )
+              )}
             </ul>
+          )}
+          {hasAnyText && (
+            <p className="mt-3 text-[12px] text-muted-text">
+              Won&apos;t be saved to Downloads · shown as plain text after you accept.
+            </p>
           )}
         </div>
 

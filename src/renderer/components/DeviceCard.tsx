@@ -1,4 +1,4 @@
-import { FolderPlus, FolderUp, ShieldAlert } from 'lucide-react';
+import { FolderPlus, FolderUp, MessageSquare, ShieldAlert } from 'lucide-react';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceAvatar } from './DeviceAvatar';
 
@@ -14,6 +14,7 @@ export function DeviceCard() {
   const localDevice = useLocalDropStore((s) => s.localDevice);
   const openFilePicker = useLocalDropStore((s) => s.openFilePicker);
   const openFolderPicker = useLocalDropStore((s) => s.openFolderPicker);
+  const setActiveTab = useLocalDropStore((s) => s.setActiveTab);
 
   return (
     <section
@@ -58,6 +59,14 @@ export function DeviceCard() {
         >
           <FolderPlus className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
           <span>Send folder</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('text')}
+          className="flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-full border border-line bg-transparent px-4 text-[14px] font-normal text-ink transition-colors duration-150 hover:bg-bg"
+        >
+          <MessageSquare className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+          <span>Text</span>
         </button>
       </div>
 

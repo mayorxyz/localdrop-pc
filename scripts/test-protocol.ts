@@ -35,6 +35,7 @@ import {
   DEVICE_NAME_MAX_LENGTH,
   DISCOVERY_PORT,
   LARGE_FILE_THRESHOLD_BYTES,
+  MAX_TEXT_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   SettingsSchema,
   type DuplicatePolicy,
@@ -42,6 +43,7 @@ import {
   type IncomingStreamRequest,
   type PeerDevice,
   type StreamEvent,
+  type TextMessage,
   type TransferProgressEvent,
 } from '../src/shared/protocol';
 
@@ -1538,6 +1540,234 @@ async function main(): Promise<void> {
     }
 
     console.log('PASS 17: Pause ("Waiting for connection"), .part retention, IP-changed rediscovery auto-resume via /upload-status + /upload?offset=, completed-file skip, cancel & expiry cleanup verified');
+
+    // ------------------------------------------------------------------
+    // PASS 18: Text sharing via existing /request & /upload (kind:"text")
+    // ------------------------------------------------------------------
+    const textDlDir = path.join(tmpRoot, 'text-downloads');
+    await fs.promises.mkdir(textDlDir, { recursive: true });
+    const receivedTexts: TextMessage[] = [];
+    const textTransferEvents: TransferProgressEvent[] = [];
+    const textIncomingReqs: IncomingRequest[] = [];
+    let acceptText = true;
+
+    const textServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'peer-text-rx', name: 'Text Receiver', type: 'phone', os: 'Android', port: 47563 }),
+      getSettings: () => ({
+        deviceName: 'Text Receiver',
+        deviceType: 'phone',
+        downloadDir: textDlDir,
+        port: 47563,
+        maxConcurrentFiles: 2,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      onIncomingRequest: (req) => {
+        textIncomingReqs.push(req);
+        textServer.resolveIncomingDecision(req.id, acceptText);
+      },
+      onTransferEvent: (ev) => textTransferEvents.push(ev),
+      onTextMessage: (msg) => receivedTexts.push(msg),
+    });
+    await textServer.start(47563);
+
+    const textClient = new LocalDropClient();
+    const senderLocalDevice = {
+      id: 'peer-text-tx',
+      name: 'Text Sender',
+      type: 'desktop' as const,
+      os: 'Windows',
+      ip: '127.0.0.1',
+      ips: ['127.0.0.1'],
+      port: 47564,
+      subnet: '127.0.0.0/24',
+      online: true,
+    };
+
+    try {
+      // 1) Normal text send with Unicode and HTML-like content stays plain text with zero disk writes
+      const sampleText = 'Hello 🌍!\nLine 2: <script>alert(1)</script> & "quotes"';
+      const sentTexts: TextMessage[] = [];
+      const sendResult = await textClient.sendText({
+        input: {
+          ip: '127.0.0.1',
+          port: 47563,
+          peerId: 'peer-text-rx',
+          peerName: 'Text Receiver',
+          peerType: 'phone',
+          text: sampleText,
+        },
+        localDevice: senderLocalDevice,
+        onTextMessage: (msg) => sentTexts.push(msg),
+      });
+
+      assert.ok(sendResult.sessionId.startsWith('send-txt-'));
+      assert.equal(sentTexts.length, 1);
+      assert.equal(sentTexts[0].direction, 'sending');
+      assert.equal(sentTexts[0].text, sampleText);
+      assert.equal(textIncomingReqs.length, 1);
+      assert.equal(textIncomingReqs[0].files[0].name, 'message.txt');
+      assert.equal(textIncomingReqs[0].files[0].kind, 'text');
+      assert.equal(receivedTexts.length, 1);
+      assert.equal(receivedTexts[0].direction, 'received');
+      assert.equal(receivedTexts[0].text, sampleText);
+      assert.equal(receivedTexts[0].size, Buffer.byteLength(sampleText, 'utf8'));
+      assert.equal(textTransferEvents.length, 0, 'Text-only sessions must not emit file transfer events');
+      assert.deepEqual(
+        await fs.promises.readdir(textDlDir),
+        [],
+        'Text items must NEVER be saved to Downloads'
+      );
+
+      // 2) Declined text request returns 403 error and delivers nothing
+      acceptText = false;
+      await assert.rejects(
+        () =>
+          textClient.sendText({
+            input: {
+              ip: '127.0.0.1',
+              port: 47563,
+              peerId: 'peer-text-rx',
+              peerName: 'Text Receiver',
+              peerType: 'phone',
+              text: 'Should be declined',
+            },
+            localDevice: senderLocalDevice,
+          }),
+        /declined/i
+      );
+      assert.equal(receivedTexts.length, 1, 'Declined text must not emit onTextMessage');
+      acceptText = true;
+
+      // 3) Text item > 64 KB is rejected with HTTP 413 without prompting
+      const reqCountBeforeOversize = textIncomingReqs.length;
+      const oversizeRes = await postJson('http://127.0.0.1:47563/request', {
+        id: 'sender-oversize',
+        name: 'Oversize Sender',
+        type: 'pc',
+        files: [
+          {
+            fileId: 'txt-big',
+            name: 'message.txt',
+            size: MAX_TEXT_MESSAGE_BYTES + 1,
+            mime: 'text/plain',
+            kind: 'text',
+          },
+        ],
+      });
+      assert.equal(oversizeRes.status, 413, 'Text > 64 KB must return HTTP 413');
+      assert.equal(textIncomingReqs.length, reqCountBeforeOversize, 'Oversize text must not prompt user');
+
+      // 4) Bad SHA-256 on text upload returns 422 and does NOT emit onTextMessage
+      const badBody = Buffer.from('tampered text', 'utf8');
+      const badReq = await postJson('http://127.0.0.1:47563/request', {
+        id: 'sender-bad-sha',
+        name: 'Bad SHA',
+        type: 'pc',
+        files: [
+          {
+            fileId: 'txt-bad',
+            name: 'message.txt',
+            size: badBody.length,
+            mime: 'text/plain',
+            kind: 'text',
+            sha256: '0'.repeat(64),
+          },
+        ],
+      });
+      assert.equal(badReq.status, 200);
+      const badStatus = await new Promise<number>((resolve, reject) => {
+        const u = new URL(
+          `http://127.0.0.1:47563/upload?token=${encodeURIComponent(String(badReq.json.token))}&fileId=txt-bad`
+        );
+        const r = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: `${u.pathname}${u.search}`,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Content-Length': badBody.length,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          }
+        );
+        r.on('error', reject);
+        r.end(badBody);
+      });
+      assert.equal(badStatus, 422, 'Mismatched SHA-256 on text upload must return 422');
+      assert.equal(receivedTexts.length, 1, 'Checksum-failed text must not emit onTextMessage');
+
+      // 5) Deferred-commit text upload (X-localdrop-Defer-Commit: 1 + POST /commit) stays in memory
+      const deferText = 'Deferred text payload';
+      const deferBuf = Buffer.from(deferText, 'utf8');
+      const deferSha = sha256(deferBuf);
+      const deferReq = await postJson('http://127.0.0.1:47563/request', {
+        id: 'sender-defer',
+        name: 'Defer Sender',
+        type: 'pc',
+        files: [
+          {
+            fileId: 'txt-defer',
+            name: 'message.txt',
+            size: deferBuf.length,
+            mime: 'text/plain',
+            kind: 'text',
+            sha256: deferSha,
+          },
+        ],
+      });
+      assert.equal(deferReq.status, 200);
+      const deferTok = String(deferReq.json.token);
+      const deferUploadStatus = await new Promise<number>((resolve, reject) => {
+        const u = new URL(
+          `http://127.0.0.1:47563/upload?token=${encodeURIComponent(deferTok)}&fileId=txt-defer`
+        );
+        const r = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: `${u.pathname}${u.search}`,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Content-Length': deferBuf.length,
+              'X-localdrop-Defer-Commit': '1',
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          }
+        );
+        r.on('error', reject);
+        r.end(deferBuf);
+      });
+      assert.equal(deferUploadStatus, 200);
+      assert.equal(receivedTexts.length, 1, 'Deferred text must wait for /commit');
+
+      const commitRes = await postJson(
+        `http://127.0.0.1:47563/commit?token=${encodeURIComponent(deferTok)}&fileId=txt-defer`,
+        { sha256: deferSha }
+      );
+      assert.equal(commitRes.status, 200);
+      assert.equal(receivedTexts.length, 2);
+      assert.equal(receivedTexts[1].text, deferText);
+      assert.deepEqual(
+        await fs.promises.readdir(textDlDir),
+        [],
+        'Deferred text must never write files to Downloads'
+      );
+    } finally {
+      textClient.close();
+      await textServer.stop();
+    }
+
+    console.log('PASS 18: Text sharing via POST /request & /upload (kind:"text"), 64 KB cap, decline/checksum checks, defer-commit, and zero Downloads writes verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

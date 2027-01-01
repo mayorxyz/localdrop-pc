@@ -27,12 +27,13 @@ import {
   type PickedLocalFile,
   type SessionTransferEntry,
   type StreamEvent,
+  type TextMessage,
   type TransferProgressEvent,
   type TransferStatus,
 } from '../../shared/protocol';
 import { getBridge, isElectronRuntime } from '../bridge/runtime';
 
-export type NavTab = 'transfers' | 'stream' | 'devices' | 'settings';
+export type NavTab = 'transfers' | 'text' | 'stream' | 'devices' | 'settings';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type FilterKey =
   | 'all'
@@ -44,6 +45,42 @@ export type FilterKey =
   | 'other';
 
 const THEME_STORAGE_KEY = 'localdrop-theme';
+const TEXT_HISTORY_STORAGE_KEY = 'localdrop-text-history';
+const MAX_TEXT_HISTORY = 200;
+
+function readStoredTextHistory(): TextMessage[] {
+  try {
+    const raw = window.localStorage.getItem(TEXT_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is TextMessage =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as TextMessage).id === 'string' &&
+          typeof (item as TextMessage).text === 'string' &&
+          typeof (item as TextMessage).timestampIso === 'string' &&
+          ((item as TextMessage).direction === 'sending' ||
+            (item as TextMessage).direction === 'received')
+      )
+      .slice(-MAX_TEXT_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredTextHistory(messages: TextMessage[]): void {
+  try {
+    window.localStorage.setItem(
+      TEXT_HISTORY_STORAGE_KEY,
+      JSON.stringify(messages.slice(-MAX_TEXT_HISTORY))
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
 
 function readStoredTheme(): ThemeMode {
   try {
@@ -71,6 +108,8 @@ function applyThemeClass(resolved: 'light' | 'dark'): void {
 const initialThemeMode: ThemeMode = typeof window !== 'undefined' ? readStoredTheme() : 'system';
 const initialResolvedTheme: 'light' | 'dark' = resolveTheme(initialThemeMode);
 applyThemeClass(initialResolvedTheme);
+const initialTextMessages: TextMessage[] =
+  typeof window !== 'undefined' ? readStoredTextHistory() : [];
 
 interface PendingDrop {
   folderName?: string;
@@ -98,6 +137,8 @@ interface LocalDropState {
   isSearchingDevices: boolean;
   /** Current session only — never persisted to disk, cleared when the app closes */
   transfers: SessionTransferEntry[];
+  /** Local plain-text message history (stored in localStorage only) */
+  textMessages: TextMessage[];
   activeTransfer: ActiveTransfer | null;
   incomingRequest: IncomingRequest | null;
   selectedMediaFile: PickedLocalFile | null;
@@ -136,6 +177,10 @@ interface LocalDropState {
   // Incoming request
   acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
   declineIncomingRequest: () => Promise<void>;
+
+  // Plain-text sharing
+  sendTextToDevice: (deviceId: string, text: string) => Promise<void>;
+  clearTextHistory: () => void;
 
   // LAN media streaming (no built-in player)
   pickMediaFile: () => Promise<void>;
@@ -208,6 +253,7 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   devices: [],
   isSearchingDevices: false,
   transfers: [],
+  textMessages: initialTextMessages,
   activeTransfer: null,
   incomingRequest: null,
   selectedMediaFile: null,
@@ -236,6 +282,23 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     });
     const unsubTransfer = activeBridge.onTransferEvent((event) => {
       get().applyTransferEvent(event);
+    });
+    const unsubTextMessage = activeBridge.onTextMessage((message) => {
+      set((state) => {
+        if (state.textMessages.some((m) => m.id === message.id)) {
+          return {};
+        }
+        const next = [...state.textMessages, message].slice(-MAX_TEXT_HISTORY);
+        writeStoredTextHistory(next);
+        if (message.direction === 'received') {
+          return {
+            textMessages: next,
+            activeTab: 'text',
+            toastMessage: `Message received from ${message.peerName}`,
+          };
+        }
+        return { textMessages: next };
+      });
     });
     const unsubStatus = activeBridge.onServerStatus((status) => {
       set({ serverStatus: status });
@@ -345,6 +408,7 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       unsubDevices();
       unsubIncoming();
       unsubTransfer();
+      unsubTextMessage();
       unsubStatus();
       unsubDiscoveryStatus();
       unsubSaveNotice();
@@ -831,6 +895,15 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     const req = get().incomingRequest;
     if (!req) return;
     await getBridge().respondIncoming(req.id, true, decisions);
+    const isAllText = req.files.length > 0 && req.files.every((f) => f.kind === 'text');
+    if (isAllText) {
+      set({
+        incomingRequest: null,
+        activeTab: 'text',
+        toastMessage: `Accepted text message from ${req.senderName}`,
+      });
+      return;
+    }
     const nonIdenticalCount = (req.duplicates ?? []).filter((d) => !d.identical).length;
     const allIdentical =
       Boolean(req.duplicates?.length) &&
@@ -853,6 +926,54 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
       await getBridge().respondIncoming(req.id, false);
     }
     set({ incomingRequest: null, toastMessage: 'Incoming transfer declined' });
+  },
+
+  sendTextToDevice: async (deviceId, text) => {
+    if (!isElectronRuntime()) {
+      const err = new Error('Open the LocalDrop desktop app (Electron) to send text.');
+      set({ toastMessage: err.message });
+      throw err;
+    }
+    const peer = get().devices.find((d) => d.id === deviceId);
+    if (!peer) {
+      const err = new Error('Device is no longer available.');
+      set({ toastMessage: err.message });
+      throw err;
+    }
+
+    set({ toastMessage: `Waiting for ${peer.name} to accept…` });
+    try {
+      const { message } = await getBridge().sendText({
+        ip: peer.ip,
+        port: peer.port,
+        peerId: peer.id,
+        peerName: peer.name,
+        peerType: peer.type,
+        text,
+      });
+      set((state) => {
+        const next = state.textMessages.some((m) => m.id === message.id)
+          ? state.textMessages
+          : [...state.textMessages, message].slice(-MAX_TEXT_HISTORY);
+        writeStoredTextHistory(next);
+        return {
+          textMessages: next,
+          toastMessage: `Sent message to ${peer.name}`,
+        };
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to send text to ${peer.name}`;
+      set({ toastMessage: msg });
+      throw err;
+    }
+  },
+
+  clearTextHistory: () => {
+    writeStoredTextHistory([]);
+    set({
+      textMessages: [],
+      toastMessage: 'Cleared text history',
+    });
   },
 
   pickMediaFile: async () => {

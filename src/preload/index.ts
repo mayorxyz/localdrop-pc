@@ -14,8 +14,10 @@ import type {
   PickedFolderResult,
   PickedLocalFile,
   SendFilesRequest,
+  SendTextRequest,
   StartStreamInput,
   StreamEvent,
+  TextMessage,
   TransferProgressEvent,
 } from '../shared/protocol';
 
@@ -63,6 +65,10 @@ const bridge: LocalDropBridge = {
 
   sendFiles(input: SendFilesRequest): Promise<{ sessionId: string }> {
     return ipcRenderer.invoke(IPC_CHANNELS.sendFiles, input);
+  },
+
+  sendText(input: SendTextRequest): Promise<{ sessionId: string; message: TextMessage }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.sendText, input);
   },
 
   cancelTransfer(sessionId: string, fileId?: string): Promise<void> {
@@ -129,6 +135,13 @@ const bridge: LocalDropBridge = {
       callback(payload);
     ipcRenderer.on(IPC_CHANNELS.onTransferEvent, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.onTransferEvent, listener);
+  },
+
+  onTextMessage(callback: (message: TextMessage) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, message: TextMessage) =>
+      callback(message);
+    ipcRenderer.on(IPC_CHANNELS.onTextMessage, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onTextMessage, listener);
   },
 
   onIncomingStreamRequest(callback: (req: IncomingStreamRequest) => void): () => void {

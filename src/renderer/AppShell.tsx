@@ -9,6 +9,7 @@ import { TopBar } from './components/TopBar';
 import { DevicesView } from './components/screens/DevicesView';
 import { SettingsView } from './components/screens/SettingsView';
 import { StreamView } from './components/screens/StreamView';
+import { TextView } from './components/screens/TextView';
 import { TransfersView } from './components/screens/TransfersView';
 
 export function AppShell() {
@@ -149,6 +150,7 @@ export function AppShell() {
 
       <main className="flex-1">
         {activeTab === 'transfers' && <TransfersView />}
+        {activeTab === 'text' && <TextView />}
         {activeTab === 'stream' && <StreamView />}
         {activeTab === 'devices' && <DevicesView />}
         {activeTab === 'settings' && <SettingsView />}

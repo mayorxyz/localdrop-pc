@@ -11,11 +11,13 @@ import {
   Ipv4Schema,
   LARGE_FILE_THRESHOLD_BYTES,
   MAX_CONCURRENT_FILES,
+  MAX_TEXT_MESSAGE_BYTES,
   PreflightResponseSchema,
   PROGRESS_EMIT_INTERVAL_MS,
   PROTOCOL_VERSION,
   QrPayloadSchema,
   STREAM_BUFFER_BYTES,
+  TEXT_MESSAGE_FILE_NAME,
   TransferAcceptResponseSchema,
   UploadStatusResponseSchema,
   fromWireDeviceType,
@@ -27,6 +29,8 @@ import {
   type PickedFolderResult,
   type PickedLocalFile,
   type SendFilesRequest,
+  type SendTextRequest,
+  type TextMessage,
   type TransferFileState,
   type TransferProgressEvent,
   type TransferStatus,
@@ -1148,6 +1152,138 @@ export class LocalDropClient {
     })();
 
     return { sessionId: localSessionId };
+  }
+
+  async sendText(params: {
+    input: SendTextRequest;
+    localDevice: LocalDeviceIdentity;
+    onTextMessage?: (message: TextMessage) => void;
+  }): Promise<{ sessionId: string; message: TextMessage }> {
+    const { input, localDevice, onTextMessage } = params;
+    const safeIp = Ipv4Schema.parse(input.ip);
+    const payload = Buffer.from(input.text, 'utf8');
+
+    if (input.text.trim().length === 0) {
+      throw new Error('Message cannot be empty.');
+    }
+    if (payload.byteLength > MAX_TEXT_MESSAGE_BYTES) {
+      throw new Error(`Text message exceeds the ${MAX_TEXT_MESSAGE_BYTES / 1024} KB limit.`);
+    }
+
+    const fileId = `txt-${crypto.randomBytes(6).toString('hex')}`;
+    const sha256 = crypto.createHash('sha256').update(payload).digest('hex');
+
+    // Uses existing POST /request with name "message.txt" and "kind": "text"
+    const requestRes = await httpPostJson(
+      `http://${safeIp}:${input.port}/request`,
+      {
+        id: localDevice.id,
+        name: localDevice.name,
+        type: toWireDeviceType(localDevice.type),
+        files: [
+          {
+            fileId,
+            name: TEXT_MESSAGE_FILE_NAME,
+            size: payload.byteLength,
+            mime: 'text/plain',
+            category: 'documents',
+            kind: 'text',
+            sha256,
+          },
+        ],
+      },
+      { agent: this.httpAgent }
+    );
+
+    if (requestRes.statusCode !== 200) {
+      const reason =
+        requestRes.body &&
+        typeof requestRes.body === 'object' &&
+        'reason' in requestRes.body &&
+        typeof (requestRes.body as { reason?: unknown }).reason === 'string'
+          ? (requestRes.body as { reason: string }).reason
+          : requestRes.statusCode === 403
+            ? 'Message declined by recipient.'
+            : `Peer rejected message (status ${requestRes.statusCode}).`;
+      throw new Error(reason);
+    }
+
+    const accepted = TransferAcceptResponseSchema.parse(requestRes.body);
+    const acceptedFileIds = accepted.acceptedFileIds ?? [fileId];
+    if (!acceptedFileIds.includes(fileId)) {
+      throw new Error('Message was skipped by recipient.');
+    }
+
+    // Uses existing POST /upload?token=...&fileId=... without X-localdrop-Defer-Commit
+    const uploadUrl = new URL(
+      `http://${safeIp}:${input.port}/upload?token=${encodeURIComponent(accepted.token)}&fileId=${encodeURIComponent(fileId)}`
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: uploadUrl.hostname,
+          port: uploadUrl.port,
+          path: `${uploadUrl.pathname}${uploadUrl.search}`,
+          method: 'POST',
+          agent: this.httpAgent,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Length': payload.byteLength,
+            Connection: 'keep-alive',
+          },
+          timeout: 30_000,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total <= 64 * 1024) {
+              chunks.push(chunk);
+            }
+          });
+          res.on('end', () => {
+            if ((res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300) {
+              resolve();
+              return;
+            }
+            let message = `Failed to send text (status ${res.statusCode ?? 500}).`;
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+                error?: unknown;
+              };
+              if (typeof parsed.error === 'string' && parsed.error.length > 0) {
+                message = parsed.error;
+              }
+            } catch {
+              // Keep generic message
+            }
+            reject(new Error(message));
+          });
+        }
+      );
+
+      req.setNoDelay(true);
+      req.on('timeout', () => req.destroy(new Error('Timed out sending text message.')));
+      req.on('error', reject);
+      req.end(payload);
+    });
+
+    const sessionId = `send-txt-${crypto.randomBytes(8).toString('hex')}`;
+    const message: TextMessage = {
+      id: `txt-${sessionId}-${fileId}`,
+      direction: 'sending',
+      peerId: input.peerId,
+      peerName: input.peerName,
+      peerType: input.peerType,
+      peerIp: safeIp,
+      text: input.text,
+      size: payload.byteLength,
+      timestampIso: new Date().toISOString(),
+    };
+    onTextMessage?.(message);
+    return { sessionId, message };
   }
 
   private async streamSingleFile(params: {

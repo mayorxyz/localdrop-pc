@@ -13,6 +13,7 @@ import {
   QrConnectInputSchema,
   RemoveIncompleteSchema,
   SendFilesRequestSchema,
+  SendTextRequestSchema,
   SettingsSchema,
   StartStreamInputSchema,
   StreamStopSchema,
@@ -24,6 +25,7 @@ import {
   type IncomingStreamRequest,
   type PeerDevice,
   type StreamEvent,
+  type TextMessage,
   type TransferProgressEvent,
 } from '../shared/protocol';
 import { LocalDropClient } from './client';
@@ -315,6 +317,17 @@ function registerIpcHandlers(): void {
     });
   });
 
+  ipcMain.handle(IPC_CHANNELS.sendText, async (_event, rawInput: unknown) => {
+    const input = SendTextRequestSchema.parse(rawInput);
+    return client.sendText({
+      input,
+      localDevice: stateStore.getLocalDevice(),
+      onTextMessage: (message: TextMessage) => {
+        sendToRenderer(IPC_CHANNELS.onTextMessage, message);
+      },
+    });
+  });
+
   ipcMain.handle(IPC_CHANNELS.cancelTransfer, async (_event, rawInput: unknown) => {
     const { sessionId, fileId } = CancelTransferSchema.parse(rawInput);
     const cancelledSend = await client.cancelSession(sessionId, fileId);
@@ -566,6 +579,9 @@ if (!singleInstance) {
       },
       onTransferEvent: (event: TransferProgressEvent) => {
         sendToRenderer(IPC_CHANNELS.onTransferEvent, event);
+      },
+      onTextMessage: (message: TextMessage) => {
+        sendToRenderer(IPC_CHANNELS.onTextMessage, message);
       },
       onIncomingStreamRequest: (req: IncomingStreamRequest) => {
         pendingIncomingStreams.set(req.streamId, req);

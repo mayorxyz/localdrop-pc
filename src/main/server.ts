@@ -11,6 +11,7 @@ import {
   DiscoveryPacketSchema,
   MAX_CONCURRENT_FILES,
   MAX_JSON_BODY_BYTES,
+  MAX_TEXT_MESSAGE_BYTES,
   PreflightRequestSchema,
   PROGRESS_EMIT_INTERVAL_MS,
   PROTOCOL_VERSION,
@@ -20,6 +21,7 @@ import {
   STREAM_REQUEST_TIMEOUT_MS,
   StreamRequestSchema,
   StreamStopSchema,
+  TEXT_MESSAGE_FILE_NAME,
   TransferRequestSchema,
   fromWireDeviceType,
   toWireDeviceType,
@@ -33,6 +35,7 @@ import {
   type IncomingStreamRequest,
   type PeerDevice,
   type StreamEvent,
+  type TextMessage,
   type TransferAcceptResponse,
   type TransferFileState,
   type TransferProgressEvent,
@@ -62,6 +65,7 @@ interface PlannedFileTransfer {
   policy: DuplicatePolicy | 'new';
   resumeOffset: number;
   replacingExisting: boolean;
+  isText?: boolean;
 }
 
 interface PendingCommit {
@@ -70,6 +74,8 @@ interface PendingCommit {
   finalName: string;
   actualSha256?: string;
   bytesReceived: number;
+  isText?: boolean;
+  textContent?: string;
 }
 
 interface ActiveReceiveSession {
@@ -159,6 +165,7 @@ export interface LocalDropServerOptions {
   getSettings: () => AppSettings;
   onIncomingRequest: (req: IncomingRequest) => void;
   onTransferEvent: (event: TransferProgressEvent) => void;
+  onTextMessage?: (message: TextMessage) => void;
   onIncomingStreamRequest?: (req: IncomingStreamRequest) => void;
   onStreamAccepted?: (req: IncomingStreamRequest) => void;
   onStreamEvent?: (event: StreamEvent) => void;
@@ -533,7 +540,7 @@ export class LocalDropServer {
     await this.abortUploadForFile(session, fileId, reason);
 
     const plan = session.filePlans.get(fileId);
-    if (plan) {
+    if (plan && !plan.isText && plan.partPath) {
       await removePartFilesOnly(session.downloadDir, [plan.partPath]);
     }
     const incompleteMap = this.incompleteParts.get(session.sessionId);
@@ -722,7 +729,12 @@ export class LocalDropServer {
   private collectSessionPartPaths(session: ActiveReceiveSession): string[] {
     const paths: string[] = [];
     for (const plan of session.filePlans.values()) {
-      if (!session.completedFiles.has(plan.fileId) && fs.existsSync(plan.partPath)) {
+      if (
+        !plan.isText &&
+        plan.partPath &&
+        !session.completedFiles.has(plan.fileId) &&
+        fs.existsSync(plan.partPath)
+      ) {
         paths.push(plan.partPath);
       }
     }
@@ -856,6 +868,10 @@ export class LocalDropServer {
     statusNote?: string,
     hasIncompletePart = false
   ): void {
+    // Keep text-only sessions in the Text thread without polluting file transfers.
+    if (session.files.length > 0 && session.files.every((f) => f.kind === 'text')) {
+      return;
+    }
     const bytesTransferred = this.sumReceived(session);
     const elapsedSec = Math.max(0.1, (Date.now() - session.startedAtMs) / 1000);
     const speedMbps =
@@ -1374,28 +1390,45 @@ export class LocalDropServer {
 
     const transferReq = parsed.data;
     const filesMeta: FileMeta[] = transferReq.files.map((item) => {
-      const mime = item.mime ?? inferMimeFromName(item.name);
+      const isText = item.kind === 'text';
+      const mime = item.mime ?? (isText ? 'text/plain' : inferMimeFromName(item.name));
       return {
         id: item.fileId,
-        name: item.name,
+        name: isText ? TEXT_MESSAGE_FILE_NAME : item.name,
         size: item.size,
         mime,
-        category: item.category ?? inferCategory(item.name, mime),
+        category: item.category ?? (isText ? 'documents' : inferCategory(item.name, mime)),
+        kind: item.kind,
         sha256: item.sha256,
-        relativePath: item.relativePath,
-        mtimeMs: item.mtimeMs,
+        relativePath: isText ? undefined : item.relativePath,
+        mtimeMs: isText ? undefined : item.mtimeMs,
       };
     });
 
+    for (const file of filesMeta) {
+      if (file.kind === 'text' && file.size > MAX_TEXT_MESSAGE_BYTES) {
+        sendJson(res, 413, {
+          accepted: false,
+          reason: `Text message exceeds the ${MAX_TEXT_MESSAGE_BYTES / 1024} KB limit.`,
+        });
+        return;
+      }
+    }
+
     const computedTotal = filesMeta.reduce((sum, f) => sum + f.size, 0);
+    const diskTotal = filesMeta
+      .filter((f) => f.kind !== 'text')
+      .reduce((sum, f) => sum + f.size, 0);
     const settings = this.options.getSettings();
-    const spaceCheck = await hasEnoughFreeSpace(settings.downloadDir, computedTotal);
-    if (!spaceCheck.ok) {
-      sendJson(res, 507, {
-        accepted: false,
-        reason: 'Not enough free space in the download folder.',
-      });
-      return;
+    if (diskTotal > 0) {
+      const spaceCheck = await hasEnoughFreeSpace(settings.downloadDir, diskTotal);
+      if (!spaceCheck.ok) {
+        sendJson(res, 507, {
+          accepted: false,
+          reason: 'Not enough free space in the download folder.',
+        });
+        return;
+      }
     }
 
     // Check which incoming files already exist BEFORE prompting the user.
@@ -1408,6 +1441,9 @@ export class LocalDropServer {
     >();
 
     for (const file of filesMeta) {
+      if (file.kind === 'text') {
+        continue;
+      }
       let resolved: { targetDir: string; targetPath: string; targetName: string };
       try {
         resolved = resolveTargetFilePath(
@@ -1496,6 +1532,21 @@ export class LocalDropServer {
     const receivedByFile = new Map<string, number>();
 
     for (const file of incoming.files) {
+      if (file.kind === 'text') {
+        filePlans.set(file.id, {
+          fileId: file.id,
+          finalPath: '',
+          finalName: TEXT_MESSAGE_FILE_NAME,
+          partPath: '',
+          policy: 'new',
+          resumeOffset: 0,
+          replacingExisting: false,
+          isText: true,
+        });
+        acceptedFileIds.push(file.id);
+        continue;
+      }
+
       const target = resolvedTargets.get(file.id)!;
 
       // Identical files (same name, size, and SHA-256) are auto-skipped as "Already exists"
@@ -1707,7 +1758,7 @@ export class LocalDropServer {
     }
 
     const plan = session.filePlans.get(fidOk.data);
-    if (!plan) {
+    if (!plan || plan.isText || fileMeta.kind === 'text') {
       sendJson(res, 200, { received: 0 });
       return;
     }
@@ -1799,6 +1850,10 @@ export class LocalDropServer {
     }
 
     const fileMeta = session.files[fileIndex];
+    if (fileMeta.kind === 'text' || plan.isText) {
+      await this.handleTextUpload(req, res, session, fileIndex, fileMeta, rawOffsetParam);
+      return;
+    }
     let parsedQueryOffset: number | null = null;
     if (rawOffsetParam !== null) {
       const n = Number(rawOffsetParam);
@@ -2048,6 +2103,166 @@ export class LocalDropServer {
     }
   }
 
+  private emitReceivedTextMessage(
+    session: ActiveReceiveSession,
+    fileMeta: FileMeta,
+    text: string,
+    size: number
+  ): void {
+    this.options.onTextMessage?.({
+      id: `txt-${session.sessionId}-${fileMeta.id}`,
+      direction: 'received',
+      peerId: session.senderId,
+      peerName: session.senderName,
+      peerType: session.senderType,
+      peerIp: session.senderIp,
+      text,
+      size,
+      timestampIso: new Date().toISOString(),
+    });
+  }
+
+  private async handleTextUpload(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    session: ActiveReceiveSession,
+    fileIndex: number,
+    fileMeta: FileMeta,
+    rawOffsetParam: string | null
+  ): Promise<void> {
+    if (fileMeta.size > MAX_TEXT_MESSAGE_BYTES) {
+      sendJson(res, 413, {
+        error: `Text message exceeds the ${MAX_TEXT_MESSAGE_BYTES / 1024} KB limit.`,
+      });
+      return;
+    }
+
+    const requestedStart = parseContentRangeStart(
+      typeof req.headers['content-range'] === 'string'
+        ? req.headers['content-range']
+        : undefined
+    );
+    if ((rawOffsetParam !== null && rawOffsetParam !== '0') || (requestedStart !== null && requestedStart > 0)) {
+      sendJson(res, 400, { error: 'Text messages do not support resumed offsets.' });
+      return;
+    }
+
+    this.clearDisconnectTimer(session);
+    session.paused = false;
+    session.lastActivityAtMs = Date.now();
+    session.inFlightCount += 1;
+    session.inFlightFiles.add(fileMeta.id);
+    session.activeRequests.add(req);
+
+    const deferCommit = req.headers['x-localdrop-defer-commit'] === '1';
+
+    try {
+      const payload = await new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+
+        req.on('data', (chunk: Buffer) => {
+          if (session.cancelled || session.expired || session.cancelledFiles.has(fileMeta.id)) {
+            req.destroy();
+            reject(new Error('Transfer cancelled.'));
+            return;
+          }
+          total += chunk.length;
+          if (total > MAX_TEXT_MESSAGE_BYTES || total > fileMeta.size) {
+            req.destroy();
+            reject(
+              new Error(
+                total > MAX_TEXT_MESSAGE_BYTES
+                  ? `Text message exceeds the ${MAX_TEXT_MESSAGE_BYTES / 1024} KB limit.`
+                  : 'Incoming text exceeded declared size.'
+              )
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        req.on('end', () => resolve(Buffer.concat(chunks, total)));
+        req.on('error', reject);
+        req.on('aborted', () => reject(new Error('Text upload aborted.')));
+      });
+
+      if (session.cancelled || session.cancelledFiles.has(fileMeta.id)) {
+        if (!res.headersSent) {
+          sendJson(res, 409, { error: 'Text message transfer was cancelled.' });
+        }
+        return;
+      }
+
+      if (payload.length !== fileMeta.size) {
+        sendJson(res, 422, {
+          error: 'Received text byte length did not match declared size.',
+          bytesReceived: payload.length,
+        });
+        return;
+      }
+
+      const digest = crypto.createHash('sha256').update(payload).digest('hex');
+      const textContent = payload.toString('utf8');
+      session.receivedByFile.set(fileMeta.id, payload.length);
+
+      if (deferCommit) {
+        session.pendingCommits.set(fileMeta.id, {
+          partPath: '',
+          finalPath: '',
+          finalName: fileMeta.name,
+          actualSha256: digest,
+          bytesReceived: payload.length,
+          isText: true,
+          textContent,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          pendingCommit: true,
+          fileId: fileMeta.id,
+          kind: 'text',
+          bytesReceived: payload.length,
+          sha256: digest,
+        });
+        return;
+      }
+
+      if (fileMeta.sha256 && digest.toLowerCase() !== fileMeta.sha256.toLowerCase()) {
+        session.failedFiles.set(fileMeta.id, 'SHA-256 checksum mismatch.');
+        if (this.isSessionResolved(session)) {
+          await this.finishResolvedSession(session, fileIndex, 'SHA-256 checksum mismatch.');
+        }
+        sendJson(res, 422, { error: 'SHA-256 checksum mismatch.' });
+        return;
+      }
+
+      this.emitReceivedTextMessage(session, fileMeta, textContent, payload.length);
+      this.finalizeFileSuccess(session, fileIndex, fileMeta, digest);
+
+      sendJson(res, 200, {
+        ok: true,
+        fileId: fileMeta.id,
+        kind: 'text',
+        bytesReceived: payload.length,
+        sha256: digest,
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        const msg = err instanceof Error ? err.message : 'Text upload failed.';
+        const status = msg.includes('limit')
+          ? 413
+          : session.cancelled || session.cancelledFiles.has(fileMeta.id)
+            ? 409
+            : 400;
+        sendJson(res, status, { error: msg });
+      }
+    } finally {
+      session.inFlightCount = Math.max(0, session.inFlightCount - 1);
+      session.inFlightFiles.delete(fileMeta.id);
+      session.activeRequests.delete(req);
+    }
+  }
+
   private async handleFileCommit(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -2091,6 +2306,31 @@ export class LocalDropServer {
     const parsed = CommitFileRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       sendJson(res, 400, { error: 'Invalid commit checksum format.' });
+      return;
+    }
+
+    if (pending.isText) {
+      const expectedSha = parsed.data.sha256 ?? fileMeta.sha256;
+      const actualSha = pending.actualSha256;
+      if (expectedSha && actualSha && expectedSha.toLowerCase() !== actualSha.toLowerCase()) {
+        session.pendingCommits.delete(fidOk.data);
+        session.failedFiles.set(fileMeta.id, 'SHA-256 checksum mismatch.');
+        if (this.isSessionResolved(session)) {
+          await this.finishResolvedSession(session, fileIndex, 'SHA-256 checksum mismatch.');
+        }
+        sendJson(res, 422, { error: 'SHA-256 checksum mismatch.' });
+        return;
+      }
+      session.pendingCommits.delete(fidOk.data);
+      this.emitReceivedTextMessage(session, fileMeta, pending.textContent ?? '', pending.bytesReceived);
+      this.finalizeFileSuccess(session, fileIndex, fileMeta, actualSha);
+      sendJson(res, 200, {
+        ok: true,
+        fileId: fileMeta.id,
+        kind: 'text',
+        bytesReceived: pending.bytesReceived,
+        sha256: actualSha,
+      });
       return;
     }
 

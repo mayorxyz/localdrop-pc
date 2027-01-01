@@ -22,6 +22,8 @@ export const REQUEST_TIMEOUT_MS = 60_000;
 export const STREAM_REQUEST_TIMEOUT_MS = 30_000; // Stream requests expire after 30s
 export const DISCONNECT_TOKEN_TTL_MS = 10 * 60 * 1000; // Keep token valid 10 minutes after disconnect
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap for large folder manifests
+export const MAX_TEXT_MESSAGE_BYTES = 64 * 1024; // 64 KB cap for text messages
+export const TEXT_MESSAGE_FILE_NAME = 'message.txt';
 
 export const DeviceTypeSchema = z.enum(['desktop', 'laptop', 'phone', 'tablet']);
 export type DeviceType = z.infer<typeof DeviceTypeSchema>;
@@ -107,6 +109,9 @@ export interface DuplicateFilePlan {
   identical: boolean;
 }
 
+export const FileItemKindSchema = z.enum(['text', 'file']);
+export type FileItemKind = z.infer<typeof FileItemKindSchema>;
+
 export const FileMetaSchema = z.object({
   id: z
     .string()
@@ -117,6 +122,7 @@ export const FileMetaSchema = z.object({
   size: z.number().int().nonnegative(),
   mime: z.string().min(1).max(120),
   category: FileCategorySchema,
+  kind: FileItemKindSchema.optional(),
   sha256: z.string().length(64).optional(),
   relativePath: z.string().max(512).optional(),
   /** Source file modified time (ms since epoch) used to safely validate .part resume */
@@ -134,6 +140,7 @@ export const RequestFileItemSchema = z.object({
   size: z.number().int().nonnegative(),
   mime: z.string().min(1).max(120).optional(),
   category: FileCategorySchema.optional(),
+  kind: FileItemKindSchema.optional(),
   sha256: z.string().length(64).optional(),
   relativePath: z.string().max(512).optional(),
   mtimeMs: z.number().int().nonnegative().optional(),
@@ -358,6 +365,36 @@ export const SendFilesRequestSchema = z.object({
 });
 export type SendFilesRequest = z.infer<typeof SendFilesRequestSchema>;
 
+export interface TextMessage {
+  id: string;
+  direction: TransferDirection;
+  peerId: string;
+  peerName: string;
+  peerType: DeviceType;
+  peerIp: string;
+  text: string;
+  size: number;
+  timestampIso: string;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export const SendTextRequestSchema = z.object({
+  ip: Ipv4Schema,
+  port: z.number().int().min(1024).max(65535),
+  peerId: z.string().min(1).max(64),
+  peerName: z.string().min(1).max(64),
+  peerType: DeviceTypeSchema,
+  text: z
+    .string()
+    .refine((val) => val.trim().length > 0, 'Message cannot be empty.')
+    .refine(
+      (val) => utf8Encoder.encode(val).byteLength <= MAX_TEXT_MESSAGE_BYTES,
+      `Text message exceeds the ${MAX_TEXT_MESSAGE_BYTES / 1024} KB limit.`
+    ),
+});
+export type SendTextRequest = z.infer<typeof SendTextRequestSchema>;
+
 export const IncomingDecisionSchema = z.object({
   requestId: SafeIdSchema,
   accepted: z.boolean(),
@@ -536,6 +573,7 @@ export interface LocalDropBridge {
   inspectPaths(paths: string[]): Promise<PickedLocalFile[]>;
   getPathForFile(file: File): string | null;
   sendFiles(input: SendFilesRequest): Promise<{ sessionId: string }>;
+  sendText(input: SendTextRequest): Promise<{ sessionId: string; message: TextMessage }>;
   cancelTransfer(sessionId: string, fileId?: string): Promise<void>;
   removeIncomplete(sessionId: string, fileId?: string): Promise<{ removedCount: number }>;
   respondIncoming(
@@ -555,6 +593,7 @@ export interface LocalDropBridge {
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void;
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void;
   onTransferEvent(callback: (event: TransferProgressEvent) => void): () => void;
+  onTextMessage(callback: (message: TextMessage) => void): () => void;
   onIncomingStreamRequest(callback: (req: IncomingStreamRequest) => void): () => void;
   onStreamEvent(callback: (event: StreamEvent) => void): () => void;
   onServerStatus(
