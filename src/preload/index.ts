@@ -11,6 +11,7 @@ import type {
   IncomingRequest,
   IncomingStreamRequest,
   LocalDropBridge,
+  OpenStreamWithPlayerInput,
   PeerDevice,
   PickedFolderResult,
   PickedLocalFile,
@@ -18,6 +19,8 @@ import type {
   SendTextRequest,
   StartStreamInput,
   StreamEvent,
+  StreamOpenResult,
+  StreamPlayerState,
   TextMessage,
   TransferProgressEvent,
   TrustedDevice,
@@ -108,9 +111,30 @@ const bridge: LocalDropBridge = {
 
   respondIncomingStream(
     streamId: string,
-    accepted: boolean
-  ): Promise<{ opened: boolean; error?: string }> {
-    return ipcRenderer.invoke(IPC_CHANNELS.respondIncomingStream, { streamId, accepted });
+    accepted: boolean,
+    playerId?: string
+  ): Promise<StreamOpenResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.respondIncomingStream, {
+      streamId,
+      accepted,
+      playerId,
+    });
+  },
+
+  getStreamPlayerState(): Promise<StreamPlayerState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.getStreamPlayerState);
+  },
+
+  setStreamPlayerPreference(playerId: string): Promise<StreamPlayerState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.setStreamPlayerPreference, { playerId });
+  },
+
+  pickStreamPlayerExecutable(): Promise<StreamPlayerState | null> {
+    return ipcRenderer.invoke(IPC_CHANNELS.pickStreamPlayerExecutable);
+  },
+
+  openStreamWithPlayer(input: OpenStreamWithPlayerInput): Promise<StreamOpenResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.openStreamWithPlayer, input);
   },
 
   updateSettings(settings: AppSettings): Promise<AppSettings> {

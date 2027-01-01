@@ -481,7 +481,38 @@ export type StartStreamInput = z.infer<typeof StartStreamInputSchema>;
 export const IncomingStreamDecisionSchema = z.object({
   streamId: SafeIdSchema,
   accepted: z.boolean(),
+  playerId: z.string().min(1).max(64).optional(),
 });
+
+export type StreamPlayerKind = 'system' | 'detected' | 'custom';
+
+export interface StreamPlayerOption {
+  id: string;
+  name: string;
+  kind: StreamPlayerKind;
+  path?: string;
+  available: boolean;
+}
+
+export interface StreamPlayerState {
+  preference: string;
+  players: StreamPlayerOption[];
+}
+
+export type StreamPlayerPreference = string;
+
+export interface OpenStreamWithPlayerInput {
+  url: string;
+  fileName: string;
+  streamId: string;
+  player?: string;
+}
+
+export interface StreamOpenResult {
+  opened: boolean;
+  error?: string;
+  playerId?: string;
+}
 
 export interface IncomingStreamRequest {
   streamId: string;
@@ -619,8 +650,13 @@ export interface LocalDropBridge {
   stopStream(streamId: string): Promise<void>;
   respondIncomingStream(
     streamId: string,
-    accepted: boolean
-  ): Promise<{ opened: boolean; error?: string }>;
+    accepted: boolean,
+    playerId?: string
+  ): Promise<StreamOpenResult>;
+  getStreamPlayerState(): Promise<StreamPlayerState>;
+  setStreamPlayerPreference(playerId: string): Promise<StreamPlayerState>;
+  pickStreamPlayerExecutable(): Promise<StreamPlayerState | null>;
+  openStreamWithPlayer(input: OpenStreamWithPlayerInput): Promise<StreamOpenResult>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
   removeTrustedDevice(deviceId: string): Promise<TrustedDevice[]>;
   checkFirewall(): Promise<FirewallStatus>;

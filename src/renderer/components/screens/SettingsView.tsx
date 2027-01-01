@@ -11,6 +11,7 @@ import {
 import { getBridge } from '../../bridge/runtime';
 import { type ThemeMode, useLocalDropStore } from '../../store/useLocalDropStore';
 import { DeviceAvatar } from '../DeviceAvatar';
+import { StreamPlayerPicker } from '../StreamPlayerPicker';
 
 const AUTO_RECEIVE_OPTIONS: Array<{
   id: AutoReceiveMode;
@@ -94,6 +95,7 @@ export function SettingsView() {
   const bridgeUnavailable = useLocalDropStore((s) => s.bridgeUnavailable);
   const firewallStatus = useLocalDropStore((s) => s.firewallStatus);
   const downloadDirNotice = useLocalDropStore((s) => s.downloadDirNotice);
+  const streamPlayerState = useLocalDropStore((s) => s.streamPlayerState);
   const theme = useLocalDropStore((s) => s.theme);
   const setTheme = useLocalDropStore((s) => s.setTheme);
   const updateSettings = useLocalDropStore((s) => s.updateSettings);
@@ -388,6 +390,25 @@ export function SettingsView() {
               checked={draft.verifySha256}
               onChange={(next) => setDraft({ ...draft, verifySha256: next })}
             />
+          </div>
+
+          <div className="border-t border-line/15 pt-5">
+            <label htmlFor="default-stream-player" className="text-[13px] text-muted-text">
+              Default stream player
+            </label>
+            <div className="mt-1.5 max-w-sm">
+              <StreamPlayerPicker
+                id="default-stream-player"
+                ariaLabel="Default stream player"
+                value={streamPlayerState.preference}
+                disabled={bridgeUnavailable}
+              />
+            </div>
+            <p className="mt-1.5 text-[12px] text-muted-text">
+              Used when you accept an incoming stream. The last player you choose is remembered here.
+              System default opens a temporary playlist in Windows&apos; default media player; detected
+              players and Choose program… launch that player with the stream URL.
+            </p>
           </div>
 
           <div className="border-t border-line/15 pt-5">

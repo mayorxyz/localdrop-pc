@@ -3,11 +3,13 @@ import { Check, Film, Music, ShieldAlert, X } from 'lucide-react';
 import { formatBytes } from '../../shared/format';
 import { useLocalDropStore } from '../store/useLocalDropStore';
 import { DeviceAvatar } from './DeviceAvatar';
+import { StreamPlayerPicker } from './StreamPlayerPicker';
 
 export function IncomingStreamModal() {
   const request = useLocalDropStore((s) => s.incomingStreamRequest);
   const accept = useLocalDropStore((s) => s.acceptIncomingStream);
   const decline = useLocalDropStore((s) => s.declineIncomingStream);
+  const streamPlayerState = useLocalDropStore((s) => s.streamPlayerState);
   const [secondsLeft, setSecondsLeft] = useState(30);
 
   useEffect(() => {
@@ -66,8 +68,24 @@ export function IncomingStreamModal() {
           </div>
         </div>
 
+        <div className="mt-4">
+          <label
+            htmlFor="incoming-stream-player"
+            className="text-[13px] text-muted-text"
+          >
+            Play with
+          </label>
+          <div className="mt-1.5">
+            <StreamPlayerPicker
+              id="incoming-stream-player"
+              ariaLabel="Play with"
+              value={streamPlayerState.preference}
+            />
+          </div>
+        </div>
+
         <p className="mt-3 text-[12px] text-muted-text">
-          Accepting opens this stream in your default media player using a temporary playlist. No built-in player is used.
+          Accepting opens this stream in the selected media player. System default uses a temporary playlist; no built-in player is used.
         </p>
 
         <div className="mt-3 flex items-center gap-2 text-[12px] text-muted-text">
@@ -86,7 +104,7 @@ export function IncomingStreamModal() {
           </button>
           <button
             type="button"
-            onClick={() => void accept()}
+            onClick={() => void accept(streamPlayerState.preference)}
             className="flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
           >
             <Check className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
