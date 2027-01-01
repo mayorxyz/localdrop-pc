@@ -14,9 +14,6 @@ win:
     - target: nsis
       arch:
         - x64
-    - target: portable
-      arch:
-        - x64
 nsis:
   artifactName: '${productName}-Setup-${version}.${ext}'
   oneClick: false
@@ -29,5 +26,3 @@ nsis:
   uninstallDisplayName: '${productName} ${version}'
   deleteAppDataOnUninstall: false
   include: packaging/installer.nsh
-portable:
-  artifactName: '${productName}-Portable-${version}.${ext}'

@@ -6,5 +6,7 @@ dist-electron/
 coverage/
 .DS_Store
 *.log
+*.asar
+ld-src/
 .env*
 !.env.example

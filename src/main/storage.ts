@@ -387,7 +387,7 @@ export async function hasEnoughFreeSpace(
  */
 export async function atomicWriteJson(filePath: string, payload: unknown): Promise<void> {
   await ensureDir(path.dirname(filePath));
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   const data = JSON.stringify(payload, null, 2);
   await fs.promises.writeFile(tempPath, data, 'utf8');
   await fs.promises.rename(tempPath, filePath);
