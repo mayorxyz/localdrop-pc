@@ -25,9 +25,15 @@ import {
   reserveFileInsideFolder,
   reserveUniqueFolder,
 } from '../src/main/storage';
+import { EventEmitter } from 'node:events';
 import {
+  buildStreamPlayerState,
   cleanupStreamPlaylist,
   createTempM3uPlaylist,
+  detectInstalledStreamPlayers,
+  isLocalDropStreamUrl,
+  launchPlayerWithUrl,
+  resolveStreamPlayer,
 } from '../src/main/streamPlayer';
 import { sanitizeRelativePath } from '../src/shared/format';
 import {
@@ -2014,6 +2020,113 @@ async function main(): Promise<void> {
     }
 
     console.log('PASS 19: Auto-receive (Off/Trusted/Everyone), secret token verification & revocation, no-overwrite, notifications, and stream prompts verified');
+
+    // 20. Stream player selection: detection, preference resolution, URL validation,
+    // and spawn-based launch (shell:false, URL as separate arg, error handling)
+    const winJoin = path.win32.join;
+    const fakeEnv = {
+      ProgramFiles: 'C:\\Program Files',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      LOCALAPPDATA: 'C:\\Users\\Test\\AppData\\Local',
+      PATH: 'C:\\Tools',
+    };
+    const fakeFiles = new Set([
+      winJoin('C:\\Program Files', 'VideoLAN', 'VLC', 'vlc.exe'),
+      winJoin('C:\\Program Files', 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'),
+      winJoin('C:\\Tools', 'mpv.exe'),
+    ]);
+    const detected = detectInstalledStreamPlayers({
+      platform: 'win32',
+      env: fakeEnv,
+      fileExists: (p) => fakeFiles.has(p),
+    });
+    assert.deepEqual(
+      detected.map((p) => p.id),
+      ['vlc', 'mpv', 'potplayer'],
+      'Installed players must be detected from standard dirs and PATH'
+    );
+    assert.equal(
+      resolveStreamPlayer('vlc', { preference: 'vlc' }, {
+        platform: 'win32',
+        env: fakeEnv,
+        fileExists: (p) => fakeFiles.has(p),
+      }).path,
+      winJoin('C:\\Program Files', 'VideoLAN', 'VLC', 'vlc.exe')
+    );
+    const missingResolved = resolveStreamPlayer('mpc-hc', { preference: 'mpc-hc' }, {
+      platform: 'win32',
+      env: fakeEnv,
+      fileExists: (p) => fakeFiles.has(p),
+    });
+    assert.ok(missingResolved.error, 'Missing player must return an actionable error');
+
+    const customExePath = path.join(tmpRoot, 'custom-player.exe');
+    await fs.promises.writeFile(customExePath, 'stub');
+    const stateWithCustom = buildStreamPlayerState(
+      { preference: 'custom', customPath: customExePath },
+      { platform: 'win32', env: fakeEnv, fileExists: (p) => fakeFiles.has(p) }
+    );
+    assert.equal(stateWithCustom.preference, 'custom');
+    assert.ok(stateWithCustom.players.some((p) => p.id === 'custom' && p.available));
+
+    const customStreamUrl =
+      'http://127.0.0.1:45455/stream/stream-player-1/clip.mp4?key=test_stream_key_1234567890abcdef';
+    assert.equal(isLocalDropStreamUrl(customStreamUrl, 'stream-player-1'), true);
+    assert.equal(isLocalDropStreamUrl('file:///etc/passwd'), false);
+    assert.equal(
+      isLocalDropStreamUrl(customStreamUrl, 'different-stream'),
+      false,
+      'Stream id in URL must match expected stream id'
+    );
+
+    class FakeChild extends EventEmitter {
+      unref(): void {}
+    }
+    let capturedLaunch: { exe: string; args: string[]; options: Record<string, unknown> } | null = null;
+    const fakeSpawn = ((exe: string, args: string[], options: Record<string, unknown>) => {
+      capturedLaunch = { exe, args, options };
+      const child = new FakeChild();
+      queueMicrotask(() => {
+        child.emit('spawn');
+        queueMicrotask(() => child.emit('exit', 0, null));
+      });
+      return child;
+    }) as unknown as Parameters<typeof launchPlayerWithUrl>[2] extends infer O
+      ? O extends { spawnImpl?: infer S }
+        ? S
+        : never
+      : never;
+    const launched = await launchPlayerWithUrl(customExePath, customStreamUrl, {
+      spawnImpl: fakeSpawn,
+      startupTimeoutMs: 100,
+    });
+    assert.equal(launched.opened, true);
+    assert.ok(capturedLaunch);
+    assert.equal(capturedLaunch!.options.shell, false, 'Chosen player must never launch through a shell');
+    assert.deepEqual(capturedLaunch!.args, [customStreamUrl], 'URL must be passed as a separate argument');
+    assert.equal(capturedLaunch!.exe, customExePath);
+
+    const failingSpawn = (() => {
+      const child = new FakeChild();
+      queueMicrotask(() => child.emit('error', new Error('ENOENT')));
+      return child;
+    }) as unknown as typeof fakeSpawn;
+    const failedLaunch = await launchPlayerWithUrl(customExePath, customStreamUrl, {
+      spawnImpl: failingSpawn,
+    });
+    assert.equal(failedLaunch.opened, false);
+    assert.ok(failedLaunch.error?.includes('failed to launch'));
+
+    const savedPlayerStore = new MainStateStore(path.join(tmpRoot, 'player-state'), path.join(tmpRoot, 'player-dl'));
+    await savedPlayerStore.setStreamPlayerPrefs({
+      preference: 'custom',
+      customPath: customExePath,
+    });
+    const reloadedPlayerStore = new MainStateStore(path.join(tmpRoot, 'player-state'), path.join(tmpRoot, 'player-dl'));
+    assert.equal(reloadedPlayerStore.getStreamPlayerPrefs().preference, 'custom');
+    assert.equal(reloadedPlayerStore.getStreamPlayerPrefs().customPath, customExePath);
+
+    console.log('PASS 20: Stream player detection, preference persistence, URL validation, and shell-free spawn launch verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

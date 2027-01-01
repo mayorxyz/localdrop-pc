@@ -1,7 +1,9 @@
+import { useState } from 'react';
 import { AlertCircle, Film, FolderOpen, Music, Play, Square, X } from 'lucide-react';
 import { formatBytes } from '../../../shared/format';
 import { useLocalDropStore } from '../../store/useLocalDropStore';
 import { DeviceAvatar } from '../DeviceAvatar';
+import { StreamPlayerPicker } from '../StreamPlayerPicker';
 
 function formatStreamStatusLabel(status: string, direction: 'sending' | 'receiving', peerName: string): string {
   switch (status) {
@@ -29,13 +31,16 @@ export function StreamView() {
   const selectedMediaFile = useLocalDropStore((s) => s.selectedMediaFile);
   const activeStream = useLocalDropStore((s) => s.activeStream);
   const streamPlayerError = useLocalDropStore((s) => s.streamPlayerError);
+  const streamPlayerState = useLocalDropStore((s) => s.streamPlayerState);
   const settings = useLocalDropStore((s) => s.settings);
   const bridgeUnavailable = useLocalDropStore((s) => s.bridgeUnavailable);
+  const [showPlayerMenu, setShowPlayerMenu] = useState(false);
 
   const pickMediaFile = useLocalDropStore((s) => s.pickMediaFile);
   const clearMediaFile = useLocalDropStore((s) => s.clearMediaFile);
   const startStreamToDevice = useLocalDropStore((s) => s.startStreamToDevice);
   const stopActiveStream = useLocalDropStore((s) => s.stopActiveStream);
+  const reopenStreamWithPlayer = useLocalDropStore((s) => s.reopenStreamWithPlayer);
   const clearStreamError = useLocalDropStore((s) => s.clearStreamError);
   const setActiveTab = useLocalDropStore((s) => s.setActiveTab);
 
@@ -108,17 +113,61 @@ export function StreamView() {
               </div>
             </div>
 
-            {streamRunning && (
-              <button
-                type="button"
-                onClick={() => void stopActiveStream()}
-                className="flex h-10 shrink-0 items-center gap-2 rounded-full bg-ink px-5 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
-              >
-                <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} aria-hidden="true" />
-                <span>Stop</span>
-              </button>
-            )}
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {activeStream.direction === 'receiving' && activeStream.status === 'active' && (
+                <button
+                  type="button"
+                  onClick={() => setShowPlayerMenu((open) => !open)}
+                  aria-expanded={showPlayerMenu}
+                  className="flex h-10 items-center gap-2 rounded-full border border-line px-4 text-[14px] text-ink transition-colors duration-150 hover:bg-surface"
+                >
+                  <span>Open with another player</span>
+                </button>
+              )}
+              {streamRunning && (
+                <button
+                  type="button"
+                  onClick={() => void stopActiveStream()}
+                  className="flex h-10 shrink-0 items-center gap-2 rounded-full bg-ink px-5 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} aria-hidden="true" />
+                  <span>Stop</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {showPlayerMenu &&
+            activeStream.direction === 'receiving' &&
+            activeStream.status === 'active' && (
+              <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-line/15 pt-4">
+                <div className="min-w-[220px] max-w-sm flex-1">
+                  <label
+                    htmlFor="active-stream-player"
+                    className="text-[13px] text-muted-text"
+                  >
+                    Open with another player
+                  </label>
+                  <div className="mt-1.5">
+                    <StreamPlayerPicker
+                      id="active-stream-player"
+                      ariaLabel="Open with another player"
+                      value={streamPlayerState.preference}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void reopenStreamWithPlayer(streamPlayerState.preference);
+                    setShowPlayerMenu(false);
+                  }}
+                  className="h-10 shrink-0 rounded-full bg-ink px-5 text-[14px] text-on-ink transition-opacity duration-150 hover:opacity-85"
+                >
+                  Open
+                </button>
+              </div>
+            )}
         </section>
       )}
 

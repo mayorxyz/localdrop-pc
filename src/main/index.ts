@@ -27,6 +27,8 @@ import {
   type IncomingStreamRequest,
   type PeerDevice,
   type StreamEvent,
+  type StreamOpenResult,
+  type StreamPlayerState,
   type TextMessage,
   type TransferProgressEvent,
 } from '../shared/protocol';
@@ -36,10 +38,18 @@ import { allowWindowsFirewall, checkWindowsFirewall } from './firewall';
 import { LocalDropServer } from './server';
 import { MainStateStore } from './state';
 import {
+  buildStreamPlayerState,
   cleanupAllStreamPlaylists,
   cleanupStreamPlaylist,
   createTempM3uPlaylist,
+  CUSTOM_PLAYER_ID,
+  isLocalDropStreamUrl,
+  isValidCustomPlayerPath,
+  launchPlayerWithUrl,
   NO_PLAYER_MESSAGE,
+  resolveStreamPlayer,
+  STREAM_PLAYER_DEFINITIONS,
+  SYSTEM_PLAYER_ID,
 } from './streamPlayer';
 
 let mainWindow: BrowserWindow | null = null;
@@ -131,6 +141,55 @@ function selectReachableLocalIp(receiverIp: string): string {
 function sendToRenderer<T>(channel: string, payload: T): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send(channel, payload);
+}
+
+function getStreamPlayerStateFromStore(): StreamPlayerState {
+  return buildStreamPlayerState(stateStore.getStreamPlayerPrefs());
+}
+
+function isKnownStreamPlayerId(playerId: string): boolean {
+  return (
+    playerId === SYSTEM_PLAYER_ID ||
+    playerId === CUSTOM_PLAYER_ID ||
+    STREAM_PLAYER_DEFINITIONS.some((definition) => definition.id === playerId)
+  );
+}
+
+async function openReceivedStreamInPlayer(
+  request: { streamId: string; url: string; fileName: string },
+  requestedPlayerId?: string
+): Promise<StreamOpenResult> {
+  const prefs = stateStore.getStreamPlayerPrefs();
+  const preference = requestedPlayerId ?? prefs.preference ?? SYSTEM_PLAYER_ID;
+
+  if (!isKnownStreamPlayerId(preference)) {
+    return { opened: false, error: 'Unknown media player. Choose another player.' };
+  }
+
+  const resolved = resolveStreamPlayer(preference, prefs);
+  if (resolved.error) {
+    return { opened: false, error: resolved.error, playerId: preference };
+  }
+
+  if (preference !== prefs.preference) {
+    await stateStore.setStreamPlayerPrefs({ ...prefs, preference });
+  }
+
+  if (resolved.kind === 'system' || !resolved.path) {
+    try {
+      const m3uPath = await createTempM3uPlaylist(request.url, request.fileName, request.streamId);
+      const openErr = await shell.openPath(m3uPath);
+      if (openErr) {
+        return { opened: false, error: NO_PLAYER_MESSAGE, playerId: preference };
+      }
+      return { opened: true, playerId: preference };
+    } catch {
+      return { opened: false, error: NO_PLAYER_MESSAGE, playerId: preference };
+    }
+  }
+
+  const result = await launchPlayerWithUrl(resolved.path, request.url);
+  return { ...result, playerId: preference };
 }
 
 function createWindow(): void {
@@ -498,7 +557,8 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.respondIncomingStream, async (_event, rawInput: unknown) => {
-    const { streamId, accepted } = IncomingStreamDecisionSchema.parse(rawInput);
+    const { streamId, accepted, playerId } =
+      IncomingStreamDecisionSchema.parse(rawInput);
     const req = pendingIncomingStreams.get(streamId);
     pendingIncomingStreams.delete(streamId);
 
@@ -507,26 +567,82 @@ function registerIpcHandlers(): void {
       return { opened: false };
     }
 
-    try {
-      const m3uPath = await createTempM3uPlaylist(req.url, req.fileName, streamId);
-      const openErr = await shell.openPath(m3uPath);
-      if (openErr) {
-        sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
-          type: 'open-player-error',
-          streamId,
-          message: NO_PLAYER_MESSAGE,
-        });
-        return { opened: false, error: NO_PLAYER_MESSAGE };
-      }
-      return { opened: true };
-    } catch {
+    const result = await openReceivedStreamInPlayer(req, playerId);
+    if (!result.opened) {
       sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
         type: 'open-player-error',
         streamId,
-        message: NO_PLAYER_MESSAGE,
+        message: result.error ?? NO_PLAYER_MESSAGE,
       });
-      return { opened: false, error: NO_PLAYER_MESSAGE };
     }
+    return result;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.getStreamPlayerState, (): StreamPlayerState => {
+    return getStreamPlayerStateFromStore();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.setStreamPlayerPreference, async (_event, rawInput: unknown) => {
+    const { playerId } = z
+      .object({ playerId: z.string().min(1).max(64) })
+      .parse(rawInput);
+    if (!isKnownStreamPlayerId(playerId)) {
+      throw new Error('Unknown media player. Choose another player.');
+    }
+    const prefs = stateStore.getStreamPlayerPrefs();
+    const resolved = resolveStreamPlayer(playerId, prefs);
+    if (resolved.error) {
+      throw new Error(resolved.error);
+    }
+    await stateStore.setStreamPlayerPrefs({ ...prefs, preference: playerId });
+    return getStreamPlayerStateFromStore();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pickStreamPlayerExecutable, async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose media player program',
+      properties: ['openFile'],
+      filters: [{ name: 'Programs', extensions: ['exe'] }],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const picked = result.filePaths[0];
+    if (!isValidCustomPlayerPath(picked)) {
+      throw new Error('Choose a valid Windows program (.exe).');
+    }
+    const prefs = stateStore.getStreamPlayerPrefs();
+    await stateStore.setStreamPlayerPrefs({
+      ...prefs,
+      preference: CUSTOM_PLAYER_ID,
+      customPath: picked,
+    });
+    return getStreamPlayerStateFromStore();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.openStreamWithPlayer, async (_event, rawInput: unknown) => {
+    const input = z
+      .object({
+        url: z.string().min(1).max(2048),
+        fileName: z.string().min(1).max(255),
+        streamId: z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/),
+        player: z.string().min(1).max(64).optional(),
+      })
+      .parse(rawInput);
+    if (!isLocalDropStreamUrl(input.url, input.streamId)) {
+      return { opened: false, error: 'Invalid stream URL.' };
+    }
+    const result = await openReceivedStreamInPlayer(
+      { streamId: input.streamId, url: input.url, fileName: input.fileName },
+      input.player
+    );
+    if (!result.opened) {
+      sendToRenderer<StreamEvent>(IPC_CHANNELS.onStreamEvent, {
+        type: 'open-player-error',
+        streamId: input.streamId,
+        message: result.error ?? NO_PLAYER_MESSAGE,
+      });
+    }
+    return result;
   });
 
   ipcMain.handle(IPC_CHANNELS.updateSettings, async (_event, rawSettings: unknown) => {

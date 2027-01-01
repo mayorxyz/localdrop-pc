@@ -37,6 +37,11 @@ interface StoredPeerTrustToken {
   updatedAtIso: string;
 }
 
+interface StoredStreamPlayerPrefs {
+  preference: string;
+  customPath?: string;
+}
+
 function hashTrustToken(token: string): Buffer {
   return crypto.createHash('sha256').update(token, 'utf8').digest();
 }
@@ -74,12 +79,14 @@ export class MainStateStore {
   private readonly identityPath: string;
   private readonly trustedDevicesPath: string;
   private readonly peerTrustTokensPath: string;
+  private readonly streamPlayerPrefsPath: string;
   private readonly defaultDownloadDir: string;
 
   public readonly deviceId: string;
   private settings: AppSettings;
   private trustedDevices: StoredTrustedDevice[];
   private peerTrustTokens: Record<string, StoredPeerTrustToken>;
+  private streamPlayerPrefs: StoredStreamPlayerPrefs;
   private downloadDirNotice?: string;
 
   constructor(userDataDir: string, defaultDownloadDir: string) {
@@ -87,6 +94,7 @@ export class MainStateStore {
     this.identityPath = path.join(userDataDir, 'identity.json');
     this.trustedDevicesPath = path.join(userDataDir, 'trusted-devices.json');
     this.peerTrustTokensPath = path.join(userDataDir, 'peer-trust-tokens.json');
+    this.streamPlayerPrefsPath = path.join(userDataDir, 'stream-player.json');
     this.defaultDownloadDir = defaultDownloadDir;
 
     // Remove legacy saved history file from earlier builds if present
@@ -178,6 +186,54 @@ export class MainStateStore {
         }
       }
     }
+
+    const storedPlayerPrefs = readJsonSafe<Record<string, unknown>>(this.streamPlayerPrefsPath);
+    const rawPreference = storedPlayerPrefs?.preference;
+    const rawCustomPath = storedPlayerPrefs?.customPath;
+    this.streamPlayerPrefs = {
+      preference:
+        typeof rawPreference === 'string' &&
+        rawPreference.length > 0 &&
+        rawPreference.length <= 64 &&
+        /^[a-zA-Z0-9_-]+$/.test(rawPreference)
+          ? rawPreference
+          : 'system',
+      customPath:
+        typeof rawCustomPath === 'string' && rawCustomPath.length > 0 && rawCustomPath.length <= 1024
+          ? rawCustomPath
+          : undefined,
+    };
+  }
+
+  getStreamPlayerPrefs(): StoredStreamPlayerPrefs {
+    return {
+      preference: this.streamPlayerPrefs.preference,
+      ...(this.streamPlayerPrefs.customPath
+        ? { customPath: this.streamPlayerPrefs.customPath }
+        : {}),
+    };
+  }
+
+  async setStreamPlayerPrefs(next: {
+    preference: string;
+    customPath?: string;
+  }): Promise<StoredStreamPlayerPrefs> {
+    const preference =
+      typeof next.preference === 'string' &&
+      next.preference.length > 0 &&
+      next.preference.length <= 64 &&
+      /^[a-zA-Z0-9_-]+$/.test(next.preference)
+        ? next.preference
+        : 'system';
+    const customPath =
+      typeof next.customPath === 'string' &&
+      next.customPath.length > 0 &&
+      next.customPath.length <= 1024
+        ? next.customPath
+        : undefined;
+    this.streamPlayerPrefs = { preference, ...(customPath ? { customPath } : {}) };
+    await atomicWriteJson(this.streamPlayerPrefsPath, this.streamPlayerPrefs);
+    return this.getStreamPlayerPrefs();
   }
 
   /**

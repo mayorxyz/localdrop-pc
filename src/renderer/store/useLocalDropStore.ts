@@ -27,6 +27,7 @@ import {
   type PickedLocalFile,
   type SessionTransferEntry,
   type StreamEvent,
+  type StreamPlayerState,
   type TextMessage,
   type TransferProgressEvent,
   type TransferStatus,
@@ -147,6 +148,7 @@ interface LocalDropState {
   activeStream: ActiveStreamSession | null;
   incomingStreamRequest: IncomingStreamRequest | null;
   streamPlayerError: string | null;
+  streamPlayerState: StreamPlayerState;
   isDraggingFiles: boolean;
   pendingDrop: PendingDrop | null;
   toastMessage: string | null;
@@ -193,9 +195,13 @@ interface LocalDropState {
   clearMediaFile: () => void;
   startStreamToDevice: (deviceId: string) => Promise<void>;
   stopActiveStream: () => Promise<void>;
-  acceptIncomingStream: () => Promise<void>;
+  acceptIncomingStream: (playerId?: string) => Promise<void>;
   declineIncomingStream: () => Promise<void>;
   clearStreamError: () => void;
+  refreshStreamPlayerState: () => Promise<void>;
+  setStreamPlayerPreference: (playerId: string) => Promise<StreamPlayerState | null>;
+  chooseCustomStreamPlayer: () => Promise<StreamPlayerState | null>;
+  reopenStreamWithPlayer: (playerId?: string) => Promise<void>;
 
   // Drag-and-drop, file & folder pickers
   setDraggingFiles: (dragging: boolean) => void;
@@ -268,6 +274,12 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   activeStream: null,
   incomingStreamRequest: null,
   streamPlayerError: null,
+  streamPlayerState: {
+    preference: 'system',
+    players: [
+      { id: 'system', name: 'System default', kind: 'system', available: true },
+    ],
+  },
   isDraggingFiles: false,
   pendingDrop: null,
   toastMessage: null,
@@ -379,13 +391,10 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
           };
         }
         if (event.type === 'open-player-error') {
+          const message = event.message ?? 'No media player could open this stream. Try installing VLC.';
           return {
-            streamPlayerError: event.message ?? 'No media player could open this stream. Try installing VLC.',
-            activeStream:
-              state.activeStream?.streamId === event.streamId
-                ? { ...state.activeStream, status: 'error', errorMessage: event.message }
-                : state.activeStream,
-            toastMessage: event.message ?? 'No media player could open this stream. Try installing VLC.',
+            streamPlayerError: message,
+            toastMessage: message,
           };
         }
         return {};
@@ -406,6 +415,12 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         // Current session starts empty on every launch
         transfers: [],
       });
+      try {
+        const playerState = await activeBridge.getStreamPlayerState();
+        set({ streamPlayerState: playerState });
+      } catch {
+        // Keep the default System default option if detection fails
+      }
       if (boot.downloadDirNotice) {
         set({ toastMessage: boot.downloadDirNotice });
       } else if (boot.serverStatus.error) {
@@ -1090,9 +1105,14 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     });
   },
 
-  acceptIncomingStream: async () => {
+  acceptIncomingStream: async (playerId) => {
     const req = get().incomingStreamRequest;
     if (!req || !isElectronRuntime()) return;
+
+    const selectedPlayerId = playerId ?? get().streamPlayerState.preference;
+    const selectedPlayer = get().streamPlayerState.players.find(
+      (player) => player.id === selectedPlayerId
+    );
 
     const session: ActiveStreamSession = {
       streamId: req.streamId,
@@ -1118,21 +1138,25 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     });
 
     try {
-      const res = await getBridge().respondIncomingStream(req.streamId, true);
-      if (!res.opened && res.error) {
+      const res = await getBridge().respondIncomingStream(req.streamId, true, selectedPlayerId);
+      if (!res.opened) {
+        const msg = res.error ?? 'Unable to open stream in the selected media player.';
         set({
-          streamPlayerError: res.error,
-          activeStream: { ...session, status: 'error', errorMessage: res.error },
-          toastMessage: res.error,
+          streamPlayerError: msg,
+          activeStream: session,
+          toastMessage: msg,
         });
       } else {
-        set({ toastMessage: `Opened ${req.fileName} in your default media player` });
+        set({
+          toastMessage: `Opened ${req.fileName} in ${selectedPlayer?.name ?? 'your media player'}`,
+        });
       }
+      await get().refreshStreamPlayerState();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to open stream in media player.';
       set({
         streamPlayerError: msg,
-        activeStream: { ...session, status: 'error', errorMessage: msg },
+        activeStream: session,
         toastMessage: msg,
       });
     }
@@ -1151,6 +1175,75 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   },
 
   clearStreamError: () => set({ streamPlayerError: null }),
+
+  refreshStreamPlayerState: async () => {
+    if (!isElectronRuntime()) return;
+    try {
+      const playerState = await getBridge().getStreamPlayerState();
+      set({ streamPlayerState: playerState });
+    } catch {
+      // Keep previous player options if detection fails
+    }
+  },
+
+  setStreamPlayerPreference: async (playerId) => {
+    if (!isElectronRuntime()) return null;
+    try {
+      const playerState = await getBridge().setStreamPlayerPreference(playerId);
+      set({ streamPlayerState: playerState, streamPlayerError: null });
+      return playerState;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to select media player.';
+      set({ streamPlayerError: msg, toastMessage: msg });
+      return null;
+    }
+  },
+
+  chooseCustomStreamPlayer: async () => {
+    if (!isElectronRuntime()) return null;
+    try {
+      const playerState = await getBridge().pickStreamPlayerExecutable();
+      if (!playerState) return null;
+      set({ streamPlayerState: playerState, streamPlayerError: null });
+      return playerState;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to choose media player program.';
+      set({ streamPlayerError: msg, toastMessage: msg });
+      return null;
+    }
+  },
+
+  reopenStreamWithPlayer: async (playerId) => {
+    const active = get().activeStream;
+    if (!active || active.direction !== 'receiving' || !isElectronRuntime()) return;
+
+    const selectedPlayerId = playerId ?? get().streamPlayerState.preference;
+    const selectedPlayer = get().streamPlayerState.players.find(
+      (player) => player.id === selectedPlayerId
+    );
+    set({ streamPlayerError: null });
+
+    try {
+      const res = await getBridge().openStreamWithPlayer({
+        url: active.url,
+        fileName: active.fileName,
+        streamId: active.streamId,
+        player: selectedPlayerId,
+      });
+      if (!res.opened) {
+        const msg = res.error ?? 'Unable to open stream in the selected media player.';
+        set({ streamPlayerError: msg, toastMessage: msg });
+      } else {
+        set({
+          toastMessage: `Opened ${active.fileName} in ${selectedPlayer?.name ?? 'your media player'}`,
+        });
+      }
+      await get().refreshStreamPlayerState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to open stream in media player.';
+      set({ streamPlayerError: msg, toastMessage: msg });
+    }
+  },
 
   setDraggingFiles: (dragging) => set({ isDraggingFiles: dragging }),
 
