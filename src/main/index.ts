@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell } from 'electron';
 import { z } from 'zod';
 import {
   CancelTransferSchema,
@@ -12,6 +12,7 @@ import {
   IncomingStreamDecisionSchema,
   QrConnectInputSchema,
   RemoveIncompleteSchema,
+  RemoveTrustedDeviceSchema,
   SendFilesRequestSchema,
   SendTextRequestSchema,
   SettingsSchema,
@@ -19,6 +20,7 @@ import {
   StreamStopSchema,
   type ActiveStreamSession,
   type AppBootstrap,
+  type AutoAcceptedEvent,
   type DiscoveryStatus,
   type FirewallStatus,
   type IncomingRequest,
@@ -234,11 +236,19 @@ function registerIpcHandlers(): void {
     return {
       localDevice: stateStore.getLocalDevice(),
       settings: stateStore.getSettings(),
+      trustedDevices: stateStore.getTrustedDevices(),
       serverStatus,
       discoveryStatus,
       firewallStatus,
       downloadDirNotice: fallbackNotice ?? stateStore.getDownloadDirNotice(),
     };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.removeTrustedDevice, async (_event, rawInput: unknown) => {
+    const { deviceId } = RemoveTrustedDeviceSchema.parse(rawInput);
+    const updated = await stateStore.removeTrustedDevice(deviceId);
+    sendToRenderer(IPC_CHANNELS.onTrustedDevicesUpdated, updated);
+    return updated;
   });
 
   ipcMain.handle(IPC_CHANNELS.connectByQr, async (_event, rawInput: unknown) => {
@@ -311,6 +321,10 @@ function registerIpcHandlers(): void {
       localDevice: stateStore.getLocalDevice(),
       maxConcurrentFiles: settings.maxConcurrentFiles,
       verifySha256: settings.verifySha256,
+      trustToken: stateStore.getPeerTrustToken(input.peerId),
+      onTrustTokenReceived: async (token) => {
+        await stateStore.savePeerTrustToken(input.peerId, token);
+      },
       onEvent: (event: TransferProgressEvent) => {
         sendToRenderer(IPC_CHANNELS.onTransferEvent, event);
       },
@@ -322,6 +336,10 @@ function registerIpcHandlers(): void {
     return client.sendText({
       input,
       localDevice: stateStore.getLocalDevice(),
+      trustToken: stateStore.getPeerTrustToken(input.peerId),
+      onTrustTokenReceived: async (token) => {
+        await stateStore.savePeerTrustToken(input.peerId, token);
+      },
       onTextMessage: (message: TextMessage) => {
         sendToRenderer(IPC_CHANNELS.onTextMessage, message);
       },
@@ -342,8 +360,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.respondIncoming, (_event, rawInput: unknown) => {
-    const { requestId, accepted, decisions } = IncomingDecisionSchema.parse(rawInput);
-    server.resolveIncomingDecision(requestId, accepted, decisions);
+    const { requestId, accepted, decisions, trustSender } =
+      IncomingDecisionSchema.parse(rawInput);
+    server.resolveIncomingDecision(requestId, accepted, decisions, trustSender);
   });
 
   ipcMain.handle(IPC_CHANNELS.pickMediaFile, async () => {
@@ -582,6 +601,24 @@ if (!singleInstance) {
       },
       onTextMessage: (message: TextMessage) => {
         sendToRenderer(IPC_CHANNELS.onTextMessage, message);
+      },
+      isTrustedSender: (deviceId: string, trustToken: string | undefined) =>
+        stateStore.verifyTrustedDevice(deviceId, trustToken),
+      trustSender: async (device) => {
+        const token = await stateStore.addTrustedDevice(device);
+        sendToRenderer(IPC_CHANNELS.onTrustedDevicesUpdated, stateStore.getTrustedDevices());
+        return token;
+      },
+      onAutoAccepted: (event: AutoAcceptedEvent) => {
+        sendToRenderer(IPC_CHANNELS.onAutoAccepted, event);
+        if (Notification.isSupported()) {
+          const body = event.isText
+            ? `Text message from ${event.senderName}`
+            : event.folderName
+              ? `Folder "${event.folderName}" from ${event.senderName}`
+              : `${event.fileCount} ${event.fileCount === 1 ? 'file' : 'files'} from ${event.senderName}`;
+          new Notification({ title: 'Auto-received in LocalDrop', body }).show();
+        }
       },
       onIncomingStreamRequest: (req: IncomingStreamRequest) => {
         pendingIncomingStreams.set(req.streamId, req);

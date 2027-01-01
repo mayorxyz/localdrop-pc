@@ -38,6 +38,8 @@ import {
   MAX_TEXT_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   SettingsSchema,
+  type AutoAcceptedEvent,
+  type AutoReceiveMode,
   type DuplicatePolicy,
   type IncomingRequest,
   type IncomingStreamRequest,
@@ -220,6 +222,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 6,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: (req) => {
         const result = incomingHandler(req);
@@ -325,6 +328,7 @@ async function main(): Promise<void> {
         localDevice: localSender,
         maxConcurrentFiles: 6,
         verifySha256: true,
+        autoReceive: 'off',
         onEvent: (ev) => {
           clientEvents.push(ev);
           if (ev.type === 'completed') resolveDone?.();
@@ -940,6 +944,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 4,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: () => {},
       onTransferEvent: () => {},
@@ -965,6 +970,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 4,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: () => {},
       onTransferEvent: () => {},
@@ -1287,6 +1293,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 1,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: (req) => pauseServer.resolveIncomingDecision(req.id, true),
       onTransferEvent: (ev) => serverEvents17.push(ev),
@@ -1377,6 +1384,7 @@ async function main(): Promise<void> {
             },
             maxConcurrentFiles: 1,
             verifySha256: true,
+            autoReceive: 'off',
             onEvent: (ev) => {
               clientEvents17.push(ev);
               if (ev.type === 'paused') {
@@ -1469,6 +1477,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 1,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: (req) => expServer.resolveIncomingDecision(req.id, true),
       onTransferEvent: () => {},
@@ -1561,6 +1570,7 @@ async function main(): Promise<void> {
         maxConcurrentFiles: 2,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       }),
       onIncomingRequest: (req) => {
         textIncomingReqs.push(req);
@@ -1768,6 +1778,242 @@ async function main(): Promise<void> {
     }
 
     console.log('PASS 18: Text sharing via POST /request & /upload (kind:"text"), 64 KB cap, decline/checksum checks, defer-commit, and zero Downloads writes verified');
+
+    // ------------------------------------------------------------------
+    // PASS 19: Auto-receive (Off / Trusted / Everyone) & secret pairing tokens
+    // ------------------------------------------------------------------
+    const trustUserDir = path.join(tmpRoot, 'trust-userdata');
+    const trustDlDir = path.join(tmpRoot, 'trust-downloads');
+    await fs.promises.mkdir(trustUserDir, { recursive: true });
+    await fs.promises.mkdir(trustDlDir, { recursive: true });
+
+    // Legacy settings.json without autoReceive must default to "off"
+    await fs.promises.writeFile(
+      path.join(trustUserDir, 'settings.json'),
+      JSON.stringify({
+        deviceName: 'Trust PC',
+        deviceType: 'desktop',
+        downloadDir: trustDlDir,
+        port: 47565,
+        maxConcurrentFiles: 2,
+        preserveFolders: true,
+        verifySha256: true,
+      }),
+      'utf8'
+    );
+    const trustStore = new MainStateStore(trustUserDir, trustDlDir);
+    assert.equal(trustStore.getSettings().autoReceive, 'off', 'Default autoReceive must be off');
+
+    let autoMode: AutoReceiveMode = 'off';
+    const promptedRequests: IncomingRequest[] = [];
+    const promptedStreams: IncomingStreamRequest[] = [];
+    const autoAcceptedEvents: AutoAcceptedEvent[] = [];
+    const trustTexts: TextMessage[] = [];
+    let trustOnAccept = true;
+
+    const trustServer = new LocalDropServer({
+      getIdentity: () => ({ id: 'trust-rx-id', name: 'Trust PC', type: 'desktop', os: 'Windows', port: 47565 }),
+      getSettings: () => ({
+        ...trustStore.getSettings(),
+        downloadDir: trustDlDir,
+        port: 47565,
+        autoReceive: autoMode,
+      }),
+      onIncomingRequest: (req) => {
+        promptedRequests.push(req);
+        trustServer.resolveIncomingDecision(req.id, true, undefined, trustOnAccept);
+      },
+      onTransferEvent: () => {},
+      onTextMessage: (msg) => trustTexts.push(msg),
+      isTrustedSender: (deviceId, token) => trustStore.verifyTrustedDevice(deviceId, token),
+      trustSender: (device) => trustStore.addTrustedDevice(device),
+      onAutoAccepted: (ev) => autoAcceptedEvents.push(ev),
+      onIncomingStreamRequest: (sreq) => {
+        promptedStreams.push(sreq);
+        trustServer.resolveIncomingStreamDecision(sreq.streamId, false);
+      },
+    });
+    await trustServer.start(47565);
+
+    const trustClient = new LocalDropClient();
+    try {
+      // Seed an existing file to verify auto-receive never overwrites
+      await fs.promises.writeFile(path.join(trustDlDir, 'note.txt'), 'ORIGINAL', 'utf8');
+
+      // 1) Initial manual accept with "Always accept" checked issues secret pairing token
+      const pairReq = await postJson('http://127.0.0.1:47565/request', {
+        id: 'trusted-phone-1',
+        name: 'Trusted Phone',
+        type: 'mobile',
+        files: [{ fileId: 'f-pair', name: 'hello.txt', size: 5 }],
+      });
+      assert.equal(pairReq.status, 200);
+      assert.equal(promptedRequests.length, 1, 'Off mode must prompt');
+      const issuedToken = String(pairReq.json.trustToken ?? '');
+      assert.ok(issuedToken.length >= 32, 'Manual accept with Always accept must return secret token');
+      // UI list must NOT expose tokenHash
+      const publicList = trustStore.getTrustedDevices();
+      assert.equal(publicList.length, 1);
+      assert.equal('tokenHash' in publicList[0], false, 'tokenHash must never be exposed to renderer');
+      // Persisted file stores hash only, never raw token
+      const rawTrustedJson = await fs.promises.readFile(path.join(trustUserDir, 'trusted-devices.json'), 'utf8');
+      assert.equal(rawTrustedJson.includes(issuedToken), false, 'Raw pairing token must not be saved on receiver');
+
+      // 2) Switch to Trusted devices only: same device id WITHOUT token or with WRONG token MUST prompt!
+      autoMode = 'trusted';
+      trustOnAccept = false;
+      const promptsBeforeSpoof = promptedRequests.length;
+
+      const noTokenRes = await postJson('http://127.0.0.1:47565/request', {
+        id: 'trusted-phone-1',
+        name: 'Trusted Phone',
+        type: 'mobile',
+        files: [{ fileId: 'f-notok', name: 'spoof.txt', size: 5 }],
+      });
+      assert.equal(noTokenRes.status, 200);
+      assert.equal(promptedRequests.length, promptsBeforeSpoof + 1, 'Same id/name without token must still prompt');
+
+      const wrongTokenRes = await postJson('http://127.0.0.1:47565/request', {
+        id: 'trusted-phone-1',
+        name: 'Trusted Phone',
+        type: 'mobile',
+        trustToken: 'x'.repeat(43),
+        files: [{ fileId: 'f-badtok', name: 'spoof2.txt', size: 5 }],
+      });
+      assert.equal(wrongTokenRes.status, 200);
+      assert.equal(promptedRequests.length, promptsBeforeSpoof + 2, 'Wrong secret token must still prompt');
+
+      // 3) Valid secret token auto-accepts files WITHOUT prompt and NEVER overwrites existing note.txt
+      const promptsBeforeValid = promptedRequests.length;
+      const newPayload = Buffer.from('NEW-DATA-123', 'utf8');
+      const autoFileReq = await postJson('http://127.0.0.1:47565/request', {
+        id: 'trusted-phone-1',
+        name: 'Trusted Phone',
+        type: 'mobile',
+        trustToken: issuedToken,
+        files: [{ fileId: 'f-auto1', name: 'note.txt', size: newPayload.length, sha256: sha256(newPayload) }],
+      });
+      assert.equal(autoFileReq.status, 200);
+      assert.equal(promptedRequests.length, promptsBeforeValid, 'Verified trusted device must NOT prompt');
+      assert.equal(autoAcceptedEvents.length, 1);
+      assert.equal(autoAcceptedEvents[0].senderName, 'Trusted Phone');
+      assert.equal(autoAcceptedEvents[0].isText, false);
+
+      const uploadAutoStatus = await new Promise<number>((resolve, reject) => {
+        const u = new URL(
+          `http://127.0.0.1:47565/upload?token=${encodeURIComponent(String(autoFileReq.json.token))}&fileId=f-auto1`
+        );
+        const r = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: `${u.pathname}${u.search}`,
+            method: 'POST',
+            headers: { 'Content-Length': newPayload.length },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          }
+        );
+        r.on('error', reject);
+        r.end(newPayload);
+      });
+      assert.equal(uploadAutoStatus, 200);
+      assert.equal(
+        await fs.promises.readFile(path.join(trustDlDir, 'note.txt'), 'utf8'),
+        'ORIGINAL',
+        'Auto-receive must NEVER overwrite existing file'
+      );
+      assert.equal(
+        await fs.promises.readFile(path.join(trustDlDir, 'note (1).txt'), 'utf8'),
+        'NEW-DATA-123',
+        'Auto-receive must save colliding file with (1) suffix'
+      );
+
+      // 4) Valid secret token auto-accepts text messages without prompt or Downloads writes
+      await trustClient.sendText({
+        input: {
+          ip: '127.0.0.1',
+          port: 47565,
+          peerId: 'trust-rx-id',
+          peerName: 'Trust PC',
+          peerType: 'desktop',
+          text: 'Hello trusted auto-receive!',
+        },
+        localDevice: {
+          id: 'trusted-phone-1',
+          name: 'Trusted Phone',
+          type: 'phone',
+          os: 'Android',
+          ip: '127.0.0.1',
+          ips: ['127.0.0.1'],
+          port: 47566,
+          subnet: '127.0.0.0/24',
+          online: true,
+        },
+        trustToken: issuedToken,
+      });
+      assert.equal(promptedRequests.length, promptsBeforeValid, 'Trusted text must NOT prompt');
+      assert.equal(trustTexts.length, 1);
+      assert.equal(trustTexts[0].text, 'Hello trusted auto-receive!');
+      assert.equal(autoAcceptedEvents.length, 2);
+      assert.equal(autoAcceptedEvents[1].isText, true);
+
+      // 5) Removing trusted device immediately revokes its secret token
+      await trustStore.removeTrustedDevice('trusted-phone-1');
+      assert.equal(trustStore.getTrustedDevices().length, 0);
+      const revokedRes = await postJson('http://127.0.0.1:47565/request', {
+        id: 'trusted-phone-1',
+        name: 'Trusted Phone',
+        type: 'mobile',
+        trustToken: issuedToken,
+        files: [{ fileId: 'f-revoked', name: 'after-remove.txt', size: 5 }],
+      });
+      assert.equal(revokedRes.status, 200);
+      assert.equal(promptedRequests.length, promptsBeforeValid + 1, 'Removed device token must be revoked');
+
+      // 6) Everyone mode auto-accepts unknown senders, blocks unsafe paths, and STILL prompts for streaming!
+      autoMode = 'everyone';
+      const promptsBeforeEveryone = promptedRequests.length;
+      const everyoneRes = await postJson('http://127.0.0.1:47565/request', {
+        id: 'stranger-99',
+        name: 'Guest Laptop',
+        type: 'pc',
+        files: [{ fileId: 'f-guest', name: 'photo.jpg', size: 10 }],
+      });
+      assert.equal(everyoneRes.status, 200);
+      assert.equal(promptedRequests.length, promptsBeforeEveryone, 'Everyone mode must auto-accept files');
+      assert.equal(autoAcceptedEvents[autoAcceptedEvents.length - 1].senderName, 'Guest Laptop');
+
+      const traversalRes = await postJson('http://127.0.0.1:47565/request', {
+        id: 'stranger-99',
+        name: 'Guest Laptop',
+        type: 'pc',
+        folderName: 'SafeFolder',
+        files: [{ fileId: 'f-trav', name: 'evil.txt', relativePath: '../../evil.txt', size: 10 }],
+      });
+      // Sanitized inside SafeFolder (never escapes downloadDir)
+      assert.equal(traversalRes.status, 200);
+      assert.equal(fs.existsSync(path.join(tmpRoot, 'evil.txt')), false, 'Traversal path must never escape');
+
+      const streamRes = await postJson('http://127.0.0.1:47565/stream-request', {
+        id: 'stranger-99',
+        name: 'Guest Laptop',
+        streamId: 'stream-ask-1',
+        fileName: 'clip.mp4',
+        size: 1024,
+        mime: 'video/mp4',
+        url: 'http://127.0.0.1:47599/stream/stream-ask-1/clip.mp4?key=test_stream_key_1234567890abcdef',
+      });
+      assert.equal(streamRes.status, 403, 'Streaming must still require manual Accept/Decline in Everyone mode');
+      assert.equal(promptedStreams.length, 1, 'Stream request must still prompt user');
+    } finally {
+      trustClient.close();
+      await trustServer.stop();
+    }
+
+    console.log('PASS 19: Auto-receive (Off/Trusted/Everyone), secret token verification & revocation, no-overwrite, notifications, and stream prompts verified');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

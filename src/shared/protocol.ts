@@ -158,6 +158,8 @@ export const TransferRequestSchema = z.object({
   name: z.string().min(1).max(64),
   type: WireDeviceTypeSchema.optional(),
   folderName: z.string().min(1).max(200).optional(),
+  /** Secret pairing token issued when recipient checked "Always accept" */
+  trustToken: z.string().min(32).max(128).optional(),
   files: z.array(RequestFileItemSchema).min(1).max(5000),
 });
 export type TransferRequest = z.infer<typeof TransferRequestSchema>;
@@ -169,6 +171,8 @@ export const TransferAcceptResponseSchema = z.object({
   skippedFileIds: z.array(z.string()).optional(),
   alreadyExistsFileIds: z.array(z.string()).optional(),
   resumeOffsets: z.record(z.string(), z.number().int().nonnegative()).optional(),
+  /** Returned only when recipient explicitly checked "Always accept" on manual approval */
+  trustToken: z.string().min(32).max(128).optional(),
 });
 export type TransferAcceptResponse = z.infer<typeof TransferAcceptResponseSchema>;
 
@@ -227,6 +231,32 @@ export const QrConnectInputSchema = z.object({
 
 export const DEVICE_NAME_MAX_LENGTH = 32;
 
+export const AutoReceiveModeSchema = z.enum(['off', 'trusted', 'everyone']);
+export type AutoReceiveMode = z.infer<typeof AutoReceiveModeSchema>;
+
+export interface TrustedDevice {
+  id: string;
+  name: string;
+  type: DeviceType;
+  addedAtIso: string;
+}
+
+export interface AutoAcceptedEvent {
+  senderId: string;
+  senderName: string;
+  senderType: DeviceType;
+  senderIp: string;
+  folderName?: string;
+  fileCount: number;
+  isText: boolean;
+  totalBytes: number;
+  timestampIso: string;
+}
+
+export const RemoveTrustedDeviceSchema = z.object({
+  deviceId: SafeIdSchema,
+});
+
 export const SettingsSchema = z.object({
   deviceName: z
     .string()
@@ -239,6 +269,7 @@ export const SettingsSchema = z.object({
   maxConcurrentFiles: z.number().int().min(1).max(MAX_CONCURRENT_FILES),
   preserveFolders: z.boolean(),
   verifySha256: z.boolean(),
+  autoReceive: AutoReceiveModeSchema.default('off'),
 });
 export type AppSettings = z.infer<typeof SettingsSchema>;
 
@@ -399,6 +430,7 @@ export const IncomingDecisionSchema = z.object({
   requestId: SafeIdSchema,
   accepted: z.boolean(),
   decisions: z.record(z.string(), DuplicatePolicySchema).optional(),
+  trustSender: z.boolean().optional(),
 });
 export type IncomingDecision = z.infer<typeof IncomingDecisionSchema>;
 
@@ -551,6 +583,7 @@ export interface TransferProgressEvent {
 export interface AppBootstrap {
   localDevice: LocalDeviceIdentity;
   settings: AppSettings;
+  trustedDevices: TrustedDevice[];
   serverStatus: { listening: boolean; port: number; error?: string };
   discoveryStatus: DiscoveryStatus;
   firewallStatus: FirewallStatus;
@@ -579,7 +612,8 @@ export interface LocalDropBridge {
   respondIncoming(
     requestId: string,
     accepted: boolean,
-    decisions?: Record<string, DuplicatePolicy>
+    decisions?: Record<string, DuplicatePolicy>,
+    trustSender?: boolean
   ): Promise<void>;
   startStream(input: StartStreamInput): Promise<ActiveStreamSession>;
   stopStream(streamId: string): Promise<void>;
@@ -588,10 +622,13 @@ export interface LocalDropBridge {
     accepted: boolean
   ): Promise<{ opened: boolean; error?: string }>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
+  removeTrustedDevice(deviceId: string): Promise<TrustedDevice[]>;
   checkFirewall(): Promise<FirewallStatus>;
   allowFirewall(): Promise<FirewallStatus>;
   onDevicesUpdated(callback: (devices: PeerDevice[]) => void): () => void;
+  onTrustedDevicesUpdated(callback: (devices: TrustedDevice[]) => void): () => void;
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void;
+  onAutoAccepted(callback: (event: AutoAcceptedEvent) => void): () => void;
   onTransferEvent(callback: (event: TransferProgressEvent) => void): () => void;
   onTextMessage(callback: (message: TextMessage) => void): () => void;
   onIncomingStreamRequest(callback: (req: IncomingStreamRequest) => void): () => void;

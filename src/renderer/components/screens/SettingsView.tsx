@@ -1,13 +1,45 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Lock, Monitor, Moon, ShieldAlert, Sun } from 'lucide-react';
+import { FolderOpen, Lock, Monitor, Moon, ShieldAlert, Sun, Trash2 } from 'lucide-react';
+import { formatDateLabel } from '../../../shared/format';
 import {
   DEVICE_NAME_MAX_LENGTH,
   MAX_CONCURRENT_FILES,
   SettingsSchema,
+  type AutoReceiveMode,
   type DeviceType,
 } from '../../../shared/protocol';
 import { getBridge } from '../../bridge/runtime';
 import { type ThemeMode, useLocalDropStore } from '../../store/useLocalDropStore';
+import { DeviceAvatar } from '../DeviceAvatar';
+
+const AUTO_RECEIVE_OPTIONS: Array<{
+  id: AutoReceiveMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'off',
+    label: 'Off',
+    description: 'Always ask Accept or Decline for incoming files and text.',
+  },
+  {
+    id: 'trusted',
+    label: 'Trusted devices only',
+    description: 'Auto-accept files and text from devices verified with a pairing token.',
+  },
+  {
+    id: 'everyone',
+    label: 'Everyone',
+    description: 'Auto-accept files and text from any device on this Wi-Fi or hotspot.',
+  },
+];
+
+const DEVICE_TYPE_LABEL: Record<DeviceType, string> = {
+  desktop: 'Windows Desktop',
+  laptop: 'Laptop',
+  phone: 'Phone',
+  tablet: 'Tablet',
+};
 
 const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; icon: typeof Sun }> = [
   { id: 'system', label: 'System', icon: Monitor },
@@ -58,17 +90,20 @@ function ToggleRow({
 
 export function SettingsView() {
   const settings = useLocalDropStore((s) => s.settings);
+  const trustedDevices = useLocalDropStore((s) => s.trustedDevices);
   const bridgeUnavailable = useLocalDropStore((s) => s.bridgeUnavailable);
   const firewallStatus = useLocalDropStore((s) => s.firewallStatus);
   const downloadDirNotice = useLocalDropStore((s) => s.downloadDirNotice);
   const theme = useLocalDropStore((s) => s.theme);
   const setTheme = useLocalDropStore((s) => s.setTheme);
   const updateSettings = useLocalDropStore((s) => s.updateSettings);
+  const removeTrustedDevice = useLocalDropStore((s) => s.removeTrustedDevice);
   const allowFirewall = useLocalDropStore((s) => s.allowFirewall);
 
   const [draft, setDraft] = useState(settings);
   const [error, setError] = useState<string | null>(null);
   const [nameError, setNameError] = useState<string | null>(null);
+  const [showEveryoneWarning, setShowEveryoneWarning] = useState(false);
   const nameSaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -161,6 +196,33 @@ export function SettingsView() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save settings.');
     }
+  }
+
+  async function applyAutoReceiveMode(mode: AutoReceiveMode) {
+    setDraft((prev) => ({ ...prev, autoReceive: mode }));
+    if (bridgeUnavailable) return;
+    try {
+      const saved = await updateSettings(
+        { ...settings, autoReceive: mode },
+        mode === 'off'
+          ? 'Auto-receive turned off'
+          : mode === 'trusted'
+            ? 'Auto-receive set to trusted devices only'
+            : 'Auto-receive enabled for everyone'
+      );
+      setDraft((prev) => ({ ...prev, autoReceive: saved.autoReceive }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update auto-receive.');
+    }
+  }
+
+  function handleSelectAutoReceive(mode: AutoReceiveMode) {
+    if (mode === draft.autoReceive) return;
+    if (mode === 'everyone') {
+      setShowEveryoneWarning(true);
+      return;
+    }
+    void applyAutoReceiveMode(mode);
   }
 
   return (
@@ -328,6 +390,99 @@ export function SettingsView() {
             />
           </div>
 
+          <div className="border-t border-line/15 pt-5">
+            <h2 className="text-[15px] font-medium text-ink">Auto-receive</h2>
+            <p className="mt-1 text-[13px] text-muted-text">
+              Automatically accept incoming files and text without prompting. Free space is still checked, names are sanitized, existing files are never overwritten, files are never auto-opened, and streaming always asks.
+            </p>
+            <div
+              role="radiogroup"
+              aria-label="Auto-receive"
+              className="mt-3 grid grid-cols-1 gap-2"
+            >
+              {AUTO_RECEIVE_OPTIONS.map((option) => {
+                const selected = draft.autoReceive === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => handleSelectAutoReceive(option.id)}
+                    className={`flex w-full flex-col items-start rounded-[18px] border px-4 py-3 text-left transition-colors duration-150 ${
+                      selected
+                        ? 'border-ink bg-card'
+                        : 'border-line/30 bg-transparent hover:bg-card/60'
+                    }`}
+                  >
+                    <span className="flex w-full items-center justify-between gap-2">
+                      <span className="text-[14px] font-medium text-ink">
+                        {option.label}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`h-4 w-4 shrink-0 rounded-full border ${
+                          selected
+                            ? 'border-[5px] border-ink bg-card'
+                            : 'border-line/60 bg-transparent'
+                        }`}
+                      />
+                    </span>
+                    <span className="mt-0.5 text-[12px] text-muted-text">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="border-t border-line/15 pt-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-medium text-ink">Trusted devices</h2>
+              <span className="text-[12px] text-muted-text tabular-nums">
+                {trustedDevices.length}
+              </span>
+            </div>
+            <p className="mt-1 text-[13px] text-muted-text">
+              Devices marked &ldquo;Always accept&rdquo; are verified with a secret pairing token, not just their name or ID.
+            </p>
+            {trustedDevices.length === 0 ? (
+              <p className="mt-3 rounded-[16px] bg-card px-4 py-3 text-[13px] text-muted-text">
+                No trusted devices yet. Check &ldquo;Always accept from this device&rdquo; when accepting a transfer.
+              </p>
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {trustedDevices.map((device) => (
+                  <li
+                    key={device.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] bg-card px-3.5 py-2.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <DeviceAvatar type={device.type} name={device.name} size="sm" />
+                      <div className="min-w-0">
+                        <div className="truncate text-[14px] font-medium text-ink">
+                          {device.name}
+                        </div>
+                        <div className="truncate text-[12px] text-muted-text">
+                          {DEVICE_TYPE_LABEL[device.type]} · Added {formatDateLabel(new Date(device.addedAtIso))}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void removeTrustedDevice(device.id)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line/50 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-bg"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           {error && (
             <p role="alert" className="text-[13px] text-error">
               {error}
@@ -424,12 +579,59 @@ export function SettingsView() {
             <ul className="mt-3 space-y-2 text-[13px] text-muted-text">
               <li>Shared Zod schemas validate every network and IPC message</li>
               <li>File names are sanitized and blocked from path traversal</li>
-              <li>Session tokens are issued only after manual acceptance</li>
+              <li>Trusted devices verify a secret pairing token, never name or ID alone</li>
               <li>Node streams cap memory even on 2 GB+ files</li>
             </ul>
           </section>
         </aside>
       </div>
+
+      {showEveryoneWarning && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="auto-receive-everyone-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setShowEveryoneWarning(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-[24px] bg-card p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 text-ink">
+              <ShieldAlert className="h-5 w-5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+              <h2 id="auto-receive-everyone-title" className="text-[18px] font-medium">
+                Auto-receive from everyone?
+              </h2>
+            </div>
+            <p className="mt-3 text-[13px] leading-relaxed text-muted-text">
+              Any device on your current Wi-Fi or hotspot will be able to send files and text messages to this PC without asking first. Only use this on networks you fully trust.
+            </p>
+            <p className="mt-2 text-[12px] leading-relaxed text-muted-text">
+              Free storage is still checked, names are sanitized, existing files are never overwritten, files and APKs are never opened automatically, and streaming still asks Accept or Decline.
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowEveryoneWarning(false)}
+                className="h-10 rounded-full border border-line px-5 text-[13px] text-ink transition-colors duration-150 hover:bg-bg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowEveryoneWarning(false);
+                  void applyAutoReceiveMode('everyone');
+                }}
+                className="h-10 rounded-full bg-ink px-5 text-[13px] text-on-ink transition-opacity duration-150 hover:opacity-85"
+              >
+                Enable for everyone
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

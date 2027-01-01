@@ -27,6 +27,7 @@ import {
   toWireDeviceType,
   type ActiveStreamSession,
   type AppSettings,
+  type AutoAcceptedEvent,
   type DiscoveryPacket,
   type DuplicateFilePlan,
   type DuplicatePolicy,
@@ -119,6 +120,7 @@ interface ActiveReceiveSession {
 interface DecisionOutcome {
   accepted: boolean;
   decisions?: Record<string, DuplicatePolicy>;
+  trustSender?: boolean;
 }
 
 interface PendingDecision {
@@ -166,6 +168,13 @@ export interface LocalDropServerOptions {
   onIncomingRequest: (req: IncomingRequest) => void;
   onTransferEvent: (event: TransferProgressEvent) => void;
   onTextMessage?: (message: TextMessage) => void;
+  isTrustedSender?: (deviceId: string, trustToken: string | undefined) => boolean;
+  trustSender?: (device: {
+    id: string;
+    name: string;
+    type: PeerDevice['type'];
+  }) => Promise<string>;
+  onAutoAccepted?: (event: AutoAcceptedEvent) => void;
   onIncomingStreamRequest?: (req: IncomingStreamRequest) => void;
   onStreamAccepted?: (req: IncomingStreamRequest) => void;
   onStreamEvent?: (event: StreamEvent) => void;
@@ -483,13 +492,14 @@ export class LocalDropServer {
   resolveIncomingDecision(
     requestId: string,
     accepted: boolean,
-    decisions?: Record<string, DuplicatePolicy>
+    decisions?: Record<string, DuplicatePolicy>,
+    trustSender?: boolean
   ): boolean {
     const item = this.pending.get(requestId);
     if (!item) return false;
     clearTimeout(item.timer);
     this.pending.delete(requestId);
-    item.resolve({ accepted, decisions });
+    item.resolve({ accepted, decisions, trustSender });
     return true;
   }
 
@@ -1501,23 +1511,30 @@ export class LocalDropServer {
       duplicates: duplicates.length > 0 ? duplicates : undefined,
     };
 
-    const outcome = await new Promise<DecisionOutcome>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        resolve({ accepted: false });
-      }, REQUEST_TIMEOUT_MS);
+    const autoAccepted =
+      settings.autoReceive === 'everyone' ||
+      (settings.autoReceive === 'trusted' &&
+        Boolean(this.options.isTrustedSender?.(transferReq.id, transferReq.trustToken)));
 
-      req.once('close', () => {
-        if (!res.writableEnded && this.pending.has(requestId)) {
-          clearTimeout(timer);
-          this.pending.delete(requestId);
-          resolve({ accepted: false });
-        }
-      });
+    const outcome: DecisionOutcome = autoAccepted
+      ? { accepted: true }
+      : await new Promise<DecisionOutcome>((resolve) => {
+          const timer = setTimeout(() => {
+            this.pending.delete(requestId);
+            resolve({ accepted: false });
+          }, REQUEST_TIMEOUT_MS);
 
-      this.pending.set(requestId, { request: incoming, resolve, timer });
-      this.options.onIncomingRequest(incoming);
-    });
+          req.once('close', () => {
+            if (!res.writableEnded && this.pending.has(requestId)) {
+              clearTimeout(timer);
+              this.pending.delete(requestId);
+              resolve({ accepted: false });
+            }
+          });
+
+          this.pending.set(requestId, { request: incoming, resolve, timer });
+          this.options.onIncomingRequest(incoming);
+        });
 
     if (!outcome.accepted) {
       sendJson(res, 403, { accepted: false, reason: 'Transfer declined by recipient.' });
@@ -1556,10 +1573,10 @@ export class LocalDropServer {
         continue;
       }
 
-      // Per-file duplicate choice; default is Keep both (never overwrite)
+      // Per-file duplicate choice; auto-receive strictly enforces "keep-both" (never overwrite)
       let policy: DuplicatePolicy | 'new' = 'new';
       if (target.exists) {
-        policy = outcome.decisions?.[file.id] ?? 'keep-both';
+        policy = autoAccepted ? 'keep-both' : (outcome.decisions?.[file.id] ?? 'keep-both');
       }
 
       if (policy === 'skip') {
@@ -1661,6 +1678,30 @@ export class LocalDropServer {
       this.emitSessionEvent(session, 'started', 0);
     }
 
+    let issuedTrustToken: string | undefined;
+    if (!autoAccepted && outcome.trustSender && this.options.trustSender) {
+      issuedTrustToken = await this.options.trustSender({
+        id: incoming.senderId,
+        name: incoming.senderName,
+        type: incoming.senderType,
+      });
+    }
+
+    if (autoAccepted) {
+      const isText = incoming.files.length > 0 && incoming.files.every((f) => f.kind === 'text');
+      this.options.onAutoAccepted?.({
+        senderId: incoming.senderId,
+        senderName: incoming.senderName,
+        senderType: incoming.senderType,
+        senderIp: incoming.senderIp,
+        folderName: incoming.folderName,
+        fileCount: incoming.files.length,
+        isText,
+        totalBytes: incoming.totalBytes,
+        timestampIso: new Date().toISOString(),
+      });
+    }
+
     const response: TransferAcceptResponse = {
       token,
       accepted: true,
@@ -1668,6 +1709,7 @@ export class LocalDropServer {
       skippedFileIds: skippedFileIds.length > 0 ? skippedFileIds : undefined,
       alreadyExistsFileIds: alreadyExistsFileIds.length > 0 ? alreadyExistsFileIds : undefined,
       resumeOffsets: Object.keys(resumeOffsets).length > 0 ? resumeOffsets : undefined,
+      trustToken: issuedTrustToken,
     };
     sendJson(res, 200, response);
   }

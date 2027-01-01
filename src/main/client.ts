@@ -969,9 +969,11 @@ export class LocalDropClient {
     localDevice: LocalDeviceIdentity;
     maxConcurrentFiles: number;
     verifySha256: boolean;
+    trustToken?: string;
+    onTrustTokenReceived?: (token: string) => void | Promise<void>;
     onEvent: (event: TransferProgressEvent) => void;
   }): Promise<{ sessionId: string }> {
-    const { input, localDevice, verifySha256, onEvent } = params;
+    const { input, localDevice, verifySha256, trustToken, onTrustTokenReceived, onEvent } = params;
     const safeIp = Ipv4Schema.parse(input.ip);
     const pickedFiles = input.folderPath
       ? (await this.inspectFolderPath(input.folderPath)).files
@@ -1025,6 +1027,7 @@ export class LocalDropClient {
         name: localDevice.name,
         type: toWireDeviceType(localDevice.type),
         folderName,
+        ...(trustToken ? { trustToken } : {}),
         files: filesMeta.map((f) => ({
           fileId: f.id,
           name: f.name,
@@ -1053,6 +1056,9 @@ export class LocalDropClient {
     }
 
     const accepted = TransferAcceptResponseSchema.parse(requestRes.body);
+    if (accepted.trustToken) {
+      await onTrustTokenReceived?.(accepted.trustToken);
+    }
     const localSessionId = `send-${crypto.randomBytes(8).toString('hex')}`;
     const acceptedFileIds = accepted.acceptedFileIds ?? filesMeta.map((f) => f.id);
     const acceptedSet = new Set(acceptedFileIds);
@@ -1157,9 +1163,11 @@ export class LocalDropClient {
   async sendText(params: {
     input: SendTextRequest;
     localDevice: LocalDeviceIdentity;
+    trustToken?: string;
+    onTrustTokenReceived?: (token: string) => void | Promise<void>;
     onTextMessage?: (message: TextMessage) => void;
   }): Promise<{ sessionId: string; message: TextMessage }> {
-    const { input, localDevice, onTextMessage } = params;
+    const { input, localDevice, trustToken, onTrustTokenReceived, onTextMessage } = params;
     const safeIp = Ipv4Schema.parse(input.ip);
     const payload = Buffer.from(input.text, 'utf8');
 
@@ -1180,6 +1188,7 @@ export class LocalDropClient {
         id: localDevice.id,
         name: localDevice.name,
         type: toWireDeviceType(localDevice.type),
+        ...(trustToken ? { trustToken } : {}),
         files: [
           {
             fileId,
@@ -1209,6 +1218,9 @@ export class LocalDropClient {
     }
 
     const accepted = TransferAcceptResponseSchema.parse(requestRes.body);
+    if (accepted.trustToken) {
+      await onTrustTokenReceived?.(accepted.trustToken);
+    }
     const acceptedFileIds = accepted.acceptedFileIds ?? [fileId];
     if (!acceptedFileIds.includes(fileId)) {
       throw new Error('Message was skipped by recipient.');

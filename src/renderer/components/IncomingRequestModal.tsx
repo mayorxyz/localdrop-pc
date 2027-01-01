@@ -19,6 +19,7 @@ export function IncomingRequestModal() {
 
   const [decisions, setDecisions] = useState<Record<string, DuplicatePolicy>>({});
   const [applyToAll, setApplyToAll] = useState(false);
+  const [alwaysAccept, setAlwaysAccept] = useState(false);
 
   const duplicates = useMemo(() => request?.duplicates ?? [], [request]);
   const nonIdenticalDuplicates = useMemo(
@@ -30,6 +31,7 @@ export function IncomingRequestModal() {
     if (!request) {
       setDecisions({});
       setApplyToAll(false);
+      setAlwaysAccept(false);
       return;
     }
     const defaults: Record<string, DuplicatePolicy> = {};
@@ -40,6 +42,7 @@ export function IncomingRequestModal() {
     }
     setDecisions(defaults);
     setApplyToAll(false);
+    setAlwaysAccept(false);
   }, [request]);
 
   if (!request) return null;
@@ -65,7 +68,10 @@ export function IncomingRequestModal() {
   };
 
   const handleAccept = () => {
-    void accept(nonIdenticalDuplicates.length > 0 ? decisions : undefined);
+    void accept(
+      nonIdenticalDuplicates.length > 0 ? decisions : undefined,
+      alwaysAccept || undefined
+    );
   };
 
   return (
@@ -231,7 +237,24 @@ export function IncomingRequestModal() {
           </div>
         )}
 
-        <div className="mt-4 flex items-center gap-2 text-[12px] text-muted-text">
+        <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-[16px] bg-surface px-3.5 py-2.5">
+          <input
+            type="checkbox"
+            checked={alwaysAccept}
+            onChange={(e) => setAlwaysAccept(e.target.checked)}
+            className="mt-0.5 h-4 w-4 shrink-0 rounded accent-ink"
+          />
+          <span className="min-w-0">
+            <span className="block text-[13px] font-medium text-ink">
+              Always accept from this device
+            </span>
+            <span className="block text-[12px] text-muted-text">
+              Pairs using a secret token. Auto-receive applies when set to Trusted devices only.
+            </span>
+          </span>
+        </label>
+
+        <div className="mt-3 flex items-center gap-2 text-[12px] text-muted-text">
           <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
           <span>Accept only if you recognize this sender on your network.</span>
         </div>

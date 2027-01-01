@@ -4,6 +4,7 @@ import type {
   ActiveStreamSession,
   AppBootstrap,
   AppSettings,
+  AutoAcceptedEvent,
   DiscoveryStatus,
   DuplicatePolicy,
   FirewallStatus,
@@ -19,6 +20,7 @@ import type {
   StreamEvent,
   TextMessage,
   TransferProgressEvent,
+  TrustedDevice,
 } from '../shared/protocol';
 
 const bridge: LocalDropBridge = {
@@ -85,9 +87,15 @@ const bridge: LocalDropBridge = {
   respondIncoming(
     requestId: string,
     accepted: boolean,
-    decisions?: Record<string, DuplicatePolicy>
+    decisions?: Record<string, DuplicatePolicy>,
+    trustSender?: boolean
   ): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.respondIncoming, { requestId, accepted, decisions });
+    return ipcRenderer.invoke(IPC_CHANNELS.respondIncoming, {
+      requestId,
+      accepted,
+      decisions,
+      trustSender,
+    });
   },
 
   startStream(input: StartStreamInput): Promise<ActiveStreamSession> {
@@ -109,6 +117,10 @@ const bridge: LocalDropBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.updateSettings, settings);
   },
 
+  removeTrustedDevice(deviceId: string): Promise<TrustedDevice[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.removeTrustedDevice, { deviceId });
+  },
+
   checkFirewall(): Promise<FirewallStatus> {
     return ipcRenderer.invoke(IPC_CHANNELS.checkFirewall);
   },
@@ -124,10 +136,24 @@ const bridge: LocalDropBridge = {
     return () => ipcRenderer.removeListener(IPC_CHANNELS.onDevicesUpdated, listener);
   },
 
+  onTrustedDevicesUpdated(callback: (devices: TrustedDevice[]) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, devices: TrustedDevice[]) =>
+      callback(devices);
+    ipcRenderer.on(IPC_CHANNELS.onTrustedDevicesUpdated, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onTrustedDevicesUpdated, listener);
+  },
+
   onIncomingRequest(callback: (req: IncomingRequest) => void): () => void {
     const listener = (_event: Electron.IpcRendererEvent, req: IncomingRequest) => callback(req);
     ipcRenderer.on(IPC_CHANNELS.onIncomingRequest, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.onIncomingRequest, listener);
+  },
+
+  onAutoAccepted(callback: (event: AutoAcceptedEvent) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, event: AutoAcceptedEvent) =>
+      callback(event);
+    ipcRenderer.on(IPC_CHANNELS.onAutoAccepted, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.onAutoAccepted, listener);
   },
 
   onTransferEvent(callback: (event: TransferProgressEvent) => void): () => void {

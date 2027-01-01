@@ -30,6 +30,7 @@ import {
   type TextMessage,
   type TransferProgressEvent,
   type TransferStatus,
+  type TrustedDevice,
 } from '../../shared/protocol';
 import { getBridge, isElectronRuntime } from '../bridge/runtime';
 
@@ -133,6 +134,7 @@ interface LocalDropState {
   theme: ThemeMode;
   resolvedTheme: 'light' | 'dark';
   settings: AppSettings;
+  trustedDevices: TrustedDevice[];
   devices: PeerDevice[];
   isSearchingDevices: boolean;
   /** Current session only — never persisted to disk, cleared when the app closes */
@@ -160,6 +162,7 @@ interface LocalDropState {
   toggleTheme: () => void;
   syncSystemTheme: () => void;
   updateSettings: (next: AppSettings, toastOverride?: string) => Promise<AppSettings>;
+  removeTrustedDevice: (deviceId: string) => Promise<void>;
 
   // Current-session transfer actions
   cancelActiveTransfer: () => Promise<void>;
@@ -175,7 +178,10 @@ interface LocalDropState {
   allowFirewall: () => Promise<void>;
 
   // Incoming request
-  acceptIncomingRequest: (decisions?: Record<string, DuplicatePolicy>) => Promise<void>;
+  acceptIncomingRequest: (
+    decisions?: Record<string, DuplicatePolicy>,
+    trustSender?: boolean
+  ) => Promise<void>;
   declineIncomingRequest: () => Promise<void>;
 
   // Plain-text sharing
@@ -211,6 +217,7 @@ const emptySettings: AppSettings = {
   maxConcurrentFiles: MAX_CONCURRENT_FILES,
   preserveFolders: true,
   verifySha256: true,
+  autoReceive: 'off',
 };
 
 const emptyLocalDevice: LocalDeviceIdentity = {
@@ -250,6 +257,7 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
   theme: initialThemeMode,
   resolvedTheme: initialResolvedTheme,
   settings: emptySettings,
+  trustedDevices: [],
   devices: [],
   isSearchingDevices: false,
   transfers: [],
@@ -277,8 +285,19 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     const unsubDevices = activeBridge.onDevicesUpdated((nextDevices) => {
       set({ devices: nextDevices });
     });
+    const unsubTrusted = activeBridge.onTrustedDevicesUpdated((nextTrusted) => {
+      set({ trustedDevices: nextTrusted });
+    });
     const unsubIncoming = activeBridge.onIncomingRequest((req) => {
       set({ incomingRequest: req });
+    });
+    const unsubAutoAccepted = activeBridge.onAutoAccepted((event) => {
+      const label = event.isText
+        ? `Auto-received text from ${event.senderName}`
+        : event.folderName
+          ? `Auto-received folder ${event.folderName} from ${event.senderName}`
+          : `Auto-received ${event.fileCount} ${event.fileCount === 1 ? 'file' : 'files'} from ${event.senderName}`;
+      set({ toastMessage: label });
     });
     const unsubTransfer = activeBridge.onTransferEvent((event) => {
       get().applyTransferEvent(event);
@@ -379,6 +398,7 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
         initialized: true,
         localDevice: boot.localDevice,
         settings: boot.settings,
+        trustedDevices: boot.trustedDevices ?? [],
         serverStatus: boot.serverStatus,
         discoveryStatus: boot.discoveryStatus,
         firewallStatus: boot.firewallStatus,
@@ -406,7 +426,9 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
 
     return () => {
       unsubDevices();
+      unsubTrusted();
       unsubIncoming();
+      unsubAutoAccepted();
       unsubTransfer();
       unsubTextMessage();
       unsubStatus();
@@ -690,6 +712,18 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     return saved;
   },
 
+  removeTrustedDevice: async (deviceId) => {
+    if (!isElectronRuntime()) {
+      set({ toastMessage: 'Open the LocalDrop desktop app (Electron) to manage trusted devices.' });
+      return;
+    }
+    const updated = await getBridge().removeTrustedDevice(deviceId);
+    set({
+      trustedDevices: updated,
+      toastMessage: 'Trusted device removed',
+    });
+  },
+
   cancelActiveTransfer: async () => {
     const current = get().activeTransfer;
     if (!current) return;
@@ -891,16 +925,18 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     }
   },
 
-  acceptIncomingRequest: async (decisions) => {
+  acceptIncomingRequest: async (decisions, trustSender) => {
     const req = get().incomingRequest;
     if (!req) return;
-    await getBridge().respondIncoming(req.id, true, decisions);
+    await getBridge().respondIncoming(req.id, true, decisions, trustSender);
     const isAllText = req.files.length > 0 && req.files.every((f) => f.kind === 'text');
     if (isAllText) {
       set({
         incomingRequest: null,
         activeTab: 'text',
-        toastMessage: `Accepted text message from ${req.senderName}`,
+        toastMessage: trustSender
+          ? `Accepted text from ${req.senderName} and marked as trusted`
+          : `Accepted text message from ${req.senderName}`,
       });
       return;
     }
@@ -912,11 +948,13 @@ export const useLocalDropStore = create<LocalDropState>((set, get) => ({
     set({
       incomingRequest: null,
       activeTab: 'transfers',
-      toastMessage: allIdentical
-        ? `${req.folderName ?? req.files[0]?.name ?? 'Files'} already exists`
-        : req.folderName
-          ? `Accepted folder ${req.folderName}`
-          : `Accepted ${req.files.length} ${req.files.length === 1 ? 'file' : 'files'} from ${req.senderName}`,
+      toastMessage: trustSender
+        ? `Accepted from ${req.senderName} and marked as trusted`
+        : allIdentical
+          ? `${req.folderName ?? req.files[0]?.name ?? 'Files'} already exists`
+          : req.folderName
+            ? `Accepted folder ${req.folderName}`
+            : `Accepted ${req.files.length} ${req.files.length === 1 ? 'file' : 'files'} from ${req.senderName}`,
     });
   },
 

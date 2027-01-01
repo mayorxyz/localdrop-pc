@@ -8,7 +8,9 @@ import {
   MAX_CONCURRENT_FILES,
   SettingsSchema,
   type AppSettings,
+  type DeviceType,
   type LocalDeviceIdentity,
+  type TrustedDevice,
 } from '../shared/protocol';
 import {
   atomicWriteJson,
@@ -20,6 +22,23 @@ import {
 
 interface IdentityFile {
   id: string;
+}
+
+interface StoredTrustedDevice {
+  id: string;
+  name: string;
+  type: DeviceType;
+  tokenHash: string;
+  addedAtIso: string;
+}
+
+interface StoredPeerTrustToken {
+  token: string;
+  updatedAtIso: string;
+}
+
+function hashTrustToken(token: string): Buffer {
+  return crypto.createHash('sha256').update(token, 'utf8').digest();
 }
 
 function getDefaultDeviceName(): string {
@@ -53,15 +72,21 @@ function ensureDefaultFolder(defaultDir: string): void {
 export class MainStateStore {
   private readonly settingsPath: string;
   private readonly identityPath: string;
+  private readonly trustedDevicesPath: string;
+  private readonly peerTrustTokensPath: string;
   private readonly defaultDownloadDir: string;
 
   public readonly deviceId: string;
   private settings: AppSettings;
+  private trustedDevices: StoredTrustedDevice[];
+  private peerTrustTokens: Record<string, StoredPeerTrustToken>;
   private downloadDirNotice?: string;
 
   constructor(userDataDir: string, defaultDownloadDir: string) {
     this.settingsPath = path.join(userDataDir, 'settings.json');
     this.identityPath = path.join(userDataDir, 'identity.json');
+    this.trustedDevicesPath = path.join(userDataDir, 'trusted-devices.json');
+    this.peerTrustTokensPath = path.join(userDataDir, 'peer-trust-tokens.json');
     this.defaultDownloadDir = defaultDownloadDir;
 
     // Remove legacy saved history file from earlier builds if present
@@ -114,8 +139,44 @@ export class MainStateStore {
         maxConcurrentFiles: MAX_CONCURRENT_FILES,
         preserveFolders: true,
         verifySha256: true,
+        autoReceive: 'off',
       };
       void atomicWriteJson(this.settingsPath, this.settings);
+    }
+
+    const storedTrusted = readJsonSafe<unknown>(this.trustedDevicesPath);
+    this.trustedDevices = Array.isArray(storedTrusted)
+      ? storedTrusted.filter(
+          (item): item is StoredTrustedDevice =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as StoredTrustedDevice).id === 'string' &&
+            typeof (item as StoredTrustedDevice).name === 'string' &&
+            typeof (item as StoredTrustedDevice).tokenHash === 'string' &&
+            /^[0-9a-f]{64}$/i.test((item as StoredTrustedDevice).tokenHash) &&
+            typeof (item as StoredTrustedDevice).addedAtIso === 'string'
+        )
+      : [];
+
+    const storedPeerTokens = readJsonSafe<Record<string, unknown>>(this.peerTrustTokensPath);
+    this.peerTrustTokens = {};
+    if (storedPeerTokens && typeof storedPeerTokens === 'object') {
+      for (const [peerId, entry] of Object.entries(storedPeerTokens)) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry as StoredPeerTrustToken).token === 'string' &&
+          (entry as StoredPeerTrustToken).token.length >= 32
+        ) {
+          this.peerTrustTokens[peerId] = {
+            token: (entry as StoredPeerTrustToken).token,
+            updatedAtIso:
+              typeof (entry as StoredPeerTrustToken).updatedAtIso === 'string'
+                ? (entry as StoredPeerTrustToken).updatedAtIso
+                : new Date().toISOString(),
+          };
+        }
+      }
     }
   }
 
@@ -180,6 +241,69 @@ export class MainStateStore {
     this.downloadDirNotice = fallbackNotice;
     await atomicWriteJson(this.settingsPath, this.settings);
     return this.getSettings();
+  }
+
+  /** Returns trusted devices without secret hashes for safe display in the UI. */
+  getTrustedDevices(): TrustedDevice[] {
+    return this.trustedDevices.map(({ id, name, type, addedAtIso }) => ({
+      id,
+      name,
+      type,
+      addedAtIso,
+    }));
+  }
+
+  /** Issues a new random pairing token, saves only its SHA-256 hash, and returns the raw token once. */
+  async addTrustedDevice(device: {
+    id: string;
+    name: string;
+    type: DeviceType;
+  }): Promise<string> {
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = hashTrustToken(rawToken).toString('hex');
+    const nextEntry: StoredTrustedDevice = {
+      id: device.id,
+      name: device.name.slice(0, DEVICE_NAME_MAX_LENGTH),
+      type: device.type,
+      tokenHash,
+      addedAtIso: new Date().toISOString(),
+    };
+    this.trustedDevices = [
+      nextEntry,
+      ...this.trustedDevices.filter((item) => item.id !== device.id),
+    ];
+    await atomicWriteJson(this.trustedDevicesPath, this.trustedDevices, { mode: 0o600 });
+    return rawToken;
+  }
+
+  /** Verifies a sender strictly by device id + timing-safe match of its secret pairing token hash. */
+  verifyTrustedDevice(deviceId: string, rawToken: string | undefined): boolean {
+    if (!rawToken || rawToken.length < 32) return false;
+    const entry = this.trustedDevices.find((item) => item.id === deviceId);
+    if (!entry) return false;
+    const expected = Buffer.from(entry.tokenHash, 'hex');
+    const provided = hashTrustToken(rawToken);
+    if (expected.length !== provided.length) return false;
+    return crypto.timingSafeEqual(expected, provided);
+  }
+
+  async removeTrustedDevice(deviceId: string): Promise<TrustedDevice[]> {
+    this.trustedDevices = this.trustedDevices.filter((item) => item.id !== deviceId);
+    await atomicWriteJson(this.trustedDevicesPath, this.trustedDevices, { mode: 0o600 });
+    return this.getTrustedDevices();
+  }
+
+  getPeerTrustToken(peerId: string): string | undefined {
+    return this.peerTrustTokens[peerId]?.token;
+  }
+
+  async savePeerTrustToken(peerId: string, token: string): Promise<void> {
+    if (!token || token.length < 32) return;
+    this.peerTrustTokens[peerId] = {
+      token,
+      updatedAtIso: new Date().toISOString(),
+    };
+    await atomicWriteJson(this.peerTrustTokensPath, this.peerTrustTokens, { mode: 0o600 });
   }
 
   getLocalDevice(): LocalDeviceIdentity {
