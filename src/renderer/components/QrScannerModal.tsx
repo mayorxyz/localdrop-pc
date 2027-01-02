@@ -121,18 +121,18 @@ export function QrScannerModal({ open, onClose, onScanned }: QrScannerModalProps
       role="dialog"
       aria-modal="true"
       aria-labelledby="qr-scanner-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-[24px] bg-card p-6"
+        className="flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-[24px] bg-card p-4 sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4">
-          <div>
+        <div className="flex shrink-0 items-start justify-between gap-4">
+          <div className="min-w-0">
             <h2
               id="qr-scanner-title"
-              className="text-[22px] font-medium tracking-[-0.01em] text-ink"
+              className="truncate text-[20px] font-medium tracking-[-0.01em] text-ink sm:text-[22px]"
             >
               Scan QR code
             </h2>
@@ -150,30 +150,32 @@ export function QrScannerModal({ open, onClose, onScanned }: QrScannerModalProps
           </button>
         </div>
 
-        <div className="relative mt-4 overflow-hidden rounded-[20px] bg-[#161616] aspect-square">
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            className="h-full w-full object-cover"
-          />
-          <canvas ref={canvasRef} className="hidden" aria-hidden="true" />
-          <div className="pointer-events-none absolute inset-10 rounded-[16px] border-2 border-accent" />
-          {connecting && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-white">
-              <Camera className="h-6 w-6" strokeWidth={1.5} aria-hidden="true" />
-              <span className="text-[14px]">Connecting to device…</span>
-            </div>
+        <div className="mt-4 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+          <div className="relative mx-auto aspect-square w-full max-h-[45vh] overflow-hidden rounded-[20px] bg-[#161616]">
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              className="h-full w-full object-cover"
+            />
+            <canvas ref={canvasRef} className="hidden" aria-hidden="true" />
+            <div className="pointer-events-none absolute inset-10 rounded-[16px] border-2 border-accent" />
+            {connecting && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-white">
+                <Camera className="h-6 w-6" strokeWidth={1.5} aria-hidden="true" />
+                <span className="text-[14px]">Connecting to device…</span>
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <p role="alert" className="mt-3 text-[13px] text-error">
+              {error}
+            </p>
           )}
         </div>
 
-        {error && (
-          <p role="alert" className="mt-3 text-[13px] text-error">
-            {error}
-          </p>
-        )}
-
-        <div className="mt-5 flex justify-end">
+        <div className="mt-4 flex shrink-0 justify-end">
           <button
             type="button"
             onClick={onClose}

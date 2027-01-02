@@ -42,22 +42,22 @@ export function DropOverlay() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="drop-picker-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-5"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-5"
           onClick={clearPendingDrop}
         >
           <div
-            className="w-full max-w-lg rounded-[24px] bg-card p-6 md:p-7"
+            className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] bg-card p-4 sm:p-6 md:p-7"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between gap-4">
-              <div>
+            <div className="flex shrink-0 items-start justify-between gap-4">
+              <div className="min-w-0">
                 <h2
                   id="drop-picker-title"
-                  className="text-[22px] font-medium tracking-[-0.01em] text-ink"
+                  className="truncate text-[20px] font-medium tracking-[-0.01em] text-ink sm:text-[22px]"
                 >
                   Choose a device
                 </h2>
-                <p className="mt-1 text-[13px] text-muted-text tabular-nums">
+                <p className="mt-1 truncate text-[13px] text-muted-text tabular-nums">
                   {pendingDrop.files.length}{' '}
                   {pendingDrop.files.length === 1 ? 'file' : 'files'} ·{' '}
                   {formatBytes(pendingDrop.totalBytes)} ready to send
@@ -73,22 +73,24 @@ export function DropOverlay() {
               </button>
             </div>
 
-            <div className="mt-4 flex flex-wrap gap-2 rounded-[20px] bg-surface p-3.5">
-              <FileChip
-                files={pendingDrop.files}
-                folderName={pendingDrop.folderName}
-                totalBytes={pendingDrop.totalBytes}
-              />
+            <div className="mt-4 flex shrink-0 flex-wrap items-center gap-2 rounded-[20px] bg-surface p-3 sm:p-3.5">
+              <div className="min-w-0 max-w-full flex-1">
+                <FileChip
+                  files={pendingDrop.files}
+                  folderName={pendingDrop.folderName}
+                  totalBytes={pendingDrop.totalBytes}
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => void openFilePicker()}
-                className="ml-auto inline-flex h-8 items-center rounded-full border border-line/40 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-card"
+                className="ml-auto inline-flex h-8 shrink-0 items-center rounded-full border border-line/40 px-3 text-[12px] text-ink transition-colors duration-150 hover:bg-card"
               >
                 Change files
               </button>
             </div>
 
-            <div className="mt-5 space-y-2">
+            <div className="mt-4 min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pr-0.5">
               {onlineDevices.length === 0 ? (
                 <p className="rounded-[20px] bg-surface p-4 text-center text-[14px] text-muted-text">
                   No online devices found yet. Open the Devices tab to wait for discovery or scan a QR code.
@@ -106,7 +108,7 @@ export function DropOverlay() {
                       <div className="truncate text-[15px] font-medium text-ink">
                         {device.name}
                       </div>
-                      <div className="text-[12px] text-muted-text tabular-nums">
+                      <div className="truncate text-[12px] text-muted-text tabular-nums">
                         {device.os} · {device.ip}
                       </div>
                     </div>
@@ -118,7 +120,7 @@ export function DropOverlay() {
               )}
             </div>
 
-            <div className="mt-5 flex justify-end">
+            <div className="mt-4 flex shrink-0 justify-end">
               <button
                 type="button"
                 onClick={clearPendingDrop}

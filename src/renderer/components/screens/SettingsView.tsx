@@ -612,26 +612,28 @@ export function SettingsView() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="auto-receive-everyone-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4"
           onClick={() => setShowEveryoneWarning(false)}
         >
           <div
-            className="w-full max-w-md rounded-[24px] bg-card p-6"
+            className="flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-[24px] bg-card p-4 sm:p-6"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-2.5 text-ink">
+            <div className="flex shrink-0 items-center gap-2.5 text-ink">
               <ShieldAlert className="h-5 w-5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
               <h2 id="auto-receive-everyone-title" className="text-[18px] font-medium">
                 Auto-receive from everyone?
               </h2>
             </div>
-            <p className="mt-3 text-[13px] leading-relaxed text-muted-text">
-              Any device on your current Wi-Fi or hotspot will be able to send files and text messages to this PC without asking first. Only use this on networks you fully trust.
-            </p>
-            <p className="mt-2 text-[12px] leading-relaxed text-muted-text">
-              Free storage is still checked, names are sanitized, existing files are never overwritten, files and APKs are never opened automatically, and streaming still asks Accept or Decline.
-            </p>
-            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            <div className="mt-3 min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pr-0.5">
+              <p className="text-[13px] leading-relaxed text-muted-text">
+                Any device on your current Wi-Fi or hotspot will be able to send files and text messages to this PC without asking first. Only use this on networks you fully trust.
+              </p>
+              <p className="text-[12px] leading-relaxed text-muted-text">
+                Free storage is still checked, names are sanitized, existing files are never overwritten, files and APKs are never opened automatically, and streaming still asks Accept or Decline.
+              </p>
+            </div>
+            <div className="mt-4 flex shrink-0 flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowEveryoneWarning(false)}

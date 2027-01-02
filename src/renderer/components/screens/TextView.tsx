@@ -133,7 +133,7 @@ export function TextView() {
             </p>
           </div>
         ) : (
-          <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-1">
+          <div className="flex flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden pr-1">
             {textMessages.map((msg) => {
               const isSent = msg.direction === 'sending';
               const isCopied = copiedId === msg.id;
@@ -142,9 +142,9 @@ export function TextView() {
               return (
                 <article
                   key={msg.id}
-                  className={`flex flex-col ${isSent ? 'items-end' : 'items-start'}`}
+                  className={`flex min-w-0 flex-col ${isSent ? 'items-end' : 'items-start'}`}
                 >
-                  <div className="mb-1 flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-muted-text">
+                  <div className="mb-1 flex max-w-full flex-wrap items-center gap-1.5 px-1 text-[11px] text-muted-text">
                     <span className="truncate font-medium text-ink/80">
                       {isSent ? `To ${msg.peerName}` : msg.peerName}
                     </span>
@@ -154,7 +154,7 @@ export function TextView() {
                     <span className="tabular-nums">{formatBytes(msg.size)}</span>
                   </div>
                   <div
-                    className={`w-full max-w-[92%] sm:max-w-[78%] rounded-[20px] px-4 py-3 ${
+                    className={`w-full min-w-0 max-w-[92%] sm:max-w-[78%] rounded-[20px] px-4 py-3 ${
                       isSent
                         ? 'rounded-tr-[6px] bg-ink text-on-ink'
                         : 'rounded-tl-[6px] bg-surface text-ink'
